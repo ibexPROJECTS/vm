@@ -1,26 +1,16 @@
 {
-  "name": "v-mind-fashion",
+  "name": "v-mind-fashion-workspace",
   "version": "1.0.0",
   "private": true,
+  "description": "V-MIND FASHION full-stack monorepo with separate frontend (Next.js) and backend (Express + MongoDB) directories",
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "build:css": "node scripts/build_css.js",
-    "start": "next start",
-    "lint": "eslint"
-  },
-  "dependencies": {
-    "@tailwindcss/postcss": "^4.0.0",
-    "lucide-react": "^1.59.0",
-    "next": "16.4.6",
-    "postcss": "^8.5.3",
-    "react": "19.3.0",
-    "react-dom": "19.3.0"
-  },
-  "devDependencies": {
-    "@tailwindcss/turbopack": "^4",
-    "eslint": "^9",
-    "eslint-config-next": "16.4.6",
-    "tailwindcss": "^4"
+    "dev:frontend": "npm --prefix frontend run dev",
+    "dev:backend": "npm --prefix backend run dev",
+    "build": "npm --prefix frontend run build",
+    "start:frontend": "npm --prefix frontend run start",
+    "start:backend": "npm --prefix backend run start",
+    "lint": "npm --prefix frontend run lint",
+    "test": "npm --prefix backend test",
+    "seed": "npm --prefix backend run seed"
   }
 }

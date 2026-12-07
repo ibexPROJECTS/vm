@@ -12,7 +12,7 @@ async function getUserRecentOrders(user) {
     $or: [{ user: user._id }, { email: user.email }]
   })
     .sort({ createdAt: -1 })
-    .limit(10)
+    .limit(20)
     .lean();
 
   return orders.map((ord) => ({
@@ -21,8 +21,19 @@ async function getUserRecentOrders(user) {
     items: ord.items
       .map((it) => `${it.name}${it.size ? ` (Size: ${it.size})` : ""}${it.qty > 1 ? ` x${it.qty}` : ""}`)
       .join(", "),
+    itemLines: ord.items || [],
+    subtotal: ord.subtotal || ord.total,
+    discountCode: ord.discountCode || "",
+    discountAmount: ord.discountAmount || 0,
+    shipping: ord.shipping || 0,
+    shippingMethod: ord.shippingMethod || "standard",
     total: `₹${Number(ord.total || 0).toLocaleString("en-IN")}`,
     rawTotal: ord.total,
+    payment: ord.payment || "Prepaid Online",
+    paymentStatus: ord.paymentStatus || "Paid",
+    paymentId: ord.paymentId || "",
+    address: ord.address || "",
+    city: ord.city || "",
     status: ord.status === "Shipped" ? `In Transit (${ord.awb || "BlueDart Express"})` : ord.status,
     rawStatus: ord.status,
     awb: ord.awb
@@ -34,10 +45,12 @@ function formatUserResponse(user, recentOrders = []) {
     id: user._id.toString(),
     name: user.name,
     email: user.email,
-    phone: user.phone || "+91 86195 91338",
+    phone: user.phone || "",
     role: user.role,
     memberTier: user.memberTier || (user.role === "admin" ? "STORE ADMIN" : "ARCHIVE MEMBER"),
     joinedDate: user.joinedDate || "November 2026",
+    wishlist: Array.isArray(user.wishlist) ? user.wishlist : [],
+    addresses: Array.isArray(user.addresses) ? user.addresses : [],
     recentOrders
   };
 }
@@ -204,6 +217,164 @@ router.put("/password", protect, async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Failed to update password." });
+  }
+});
+
+// GET /api/auth/wishlist
+router.get("/wishlist", protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id).lean();
+    return res.json({ success: true, wishlist: user?.wishlist || [] });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Failed to fetch wishlist." });
+  }
+});
+
+// POST /api/auth/wishlist/toggle
+router.post("/wishlist/toggle", protect, async (req, res) => {
+  try {
+    const { productId } = req.body;
+    if (!productId || typeof productId !== "string") {
+      return res.status(400).json({ success: false, message: "productId is required." });
+    }
+
+    const user = await User.findById(req.user._id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    const current = Array.isArray(user.wishlist) ? user.wishlist : [];
+    const exists = current.includes(productId);
+    if (exists) {
+      user.wishlist = current.filter((id) => id !== productId);
+    } else {
+      user.wishlist = [...current, productId];
+    }
+    await user.save();
+
+    return res.json({
+      success: true,
+      added: !exists,
+      wishlist: user.wishlist
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Failed to update wishlist." });
+  }
+});
+
+// GET /api/auth/addresses
+router.get("/addresses", protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id).lean();
+    return res.json({ success: true, addresses: user?.addresses || [] });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Failed to load addresses." });
+  }
+});
+
+// POST /api/auth/addresses
+router.post("/addresses", protect, async (req, res) => {
+  try {
+    const {
+      label = "Home",
+      firstName = "",
+      lastName = "",
+      phone = "",
+      address,
+      apartment = "",
+      city,
+      state = "Rajasthan",
+      pincode,
+      isDefault = false
+    } = req.body;
+
+    if (!address || !city || !pincode) {
+      return res.status(400).json({
+        success: false,
+        message: "Address, city, and PIN code are required."
+      });
+    }
+
+    const user = await User.findById(req.user._id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    const makeDefault = isDefault || user.addresses.length === 0;
+    if (makeDefault) {
+      user.addresses.forEach((a) => {
+        a.isDefault = false;
+      });
+    }
+
+    user.addresses.push({
+      label: label.trim() || "Home",
+      firstName: firstName.trim(),
+      lastName: lastName.trim(),
+      phone: phone.trim(),
+      address: address.trim(),
+      apartment: apartment.trim(),
+      city: city.trim(),
+      state: state.trim() || "Rajasthan",
+      pincode: pincode.trim(),
+      isDefault: makeDefault
+    });
+
+    await user.save();
+    return res.status(201).json({ success: true, addresses: user.addresses });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Failed to save address." });
+  }
+});
+
+// PATCH /api/auth/addresses/:addressId/default
+router.patch("/addresses/:addressId/default", protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    let found = false;
+    user.addresses.forEach((addr) => {
+      if (addr._id.toString() === req.params.addressId) {
+        addr.isDefault = true;
+        found = true;
+      } else {
+        addr.isDefault = false;
+      }
+    });
+
+    if (!found) {
+      return res.status(404).json({ success: false, message: "Address not found." });
+    }
+
+    await user.save();
+    return res.json({ success: true, addresses: user.addresses });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Failed to set default address." });
+  }
+});
+
+// DELETE /api/auth/addresses/:addressId
+router.delete("/addresses/:addressId", protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    user.addresses = user.addresses.filter(
+      (addr) => addr._id.toString() !== req.params.addressId
+    );
+    if (user.addresses.length > 0 && !user.addresses.some((a) => a.isDefault)) {
+      user.addresses[0].isDefault = true;
+    }
+
+    await user.save();
+    return res.json({ success: true, addresses: user.addresses });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Failed to delete address." });
   }
 });
 

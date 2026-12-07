@@ -110,9 +110,9 @@ const DEFAULT_SIZE_GUIDE = {
 
 const DEFAULT_STORE_SETTINGS = {
   brandName: "V-MIND FASHION",
-  warehouseAddress: "Sirsi Road, Jaipur, Rajasthan 302012, India",
-  supportLine: "+91 86195 91338 (Mon–Sat 11:30 AM – 7:00 PM IST)",
-  supportEmail: "info@vmindfashion.com",
+  warehouseAddress: "Jaipur, Rajasthan, India",
+  supportLine: "",
+  supportEmail: "",
   exchangeWindowDays: 4
 };
 
@@ -519,8 +519,8 @@ const DEFAULT_ORDERS = [
     discountPercent: 0,
     discountAmount: 0,
     total: 4299,
-    payment: "Cash on Delivery",
-    paymentMethod: "cod",
+    payment: "Prepaid Card",
+    paymentMethod: "card",
     status: "Delivered",
     awb: "BLUEDART-8829102"
   },

@@ -4,6 +4,7 @@ const User = require("./models/User");
 const Product = require("./models/Product");
 const Order = require("./models/Order");
 const Coupon = require("./models/Coupon");
+const Review = require("./models/Review");
 const StoreConfig = require("./models/StoreConfig");
 const {
   DEFAULT_NAV_LINKS,
@@ -25,7 +26,7 @@ async function ensureDatabaseSeeded({ force = false } = {}) {
     await User.create({
       name: "V-Mind Store Admin",
       email: adminEmail,
-      phone: "+91 86195 91338",
+      phone: "",
       password: process.env.ADMIN_SEED_PASSWORD || "VmindAdmin2026!",
       role: "admin",
       memberTier: "STORE ADMIN",
@@ -43,7 +44,22 @@ async function ensureDatabaseSeeded({ force = false } = {}) {
       password: process.env.DEMO_SEED_PASSWORD || "VmindLuxury2026!",
       role: "customer",
       memberTier: "ARCHIVE VIP",
-      joinedDate: "November 2026"
+      joinedDate: "November 2026",
+      wishlist: ["sku-01", "sku-03"],
+      addresses: [
+        {
+          label: "Studio Loft",
+          firstName: "Arjun",
+          lastName: "Sharma",
+          phone: "+91 98290 12345",
+          address: "B-42, Vaishali Nagar, Near Amrapali Circle",
+          apartment: "Floor 3",
+          city: "Jaipur",
+          state: "Rajasthan",
+          pincode: "302021",
+          isDefault: true
+        }
+      ]
     });
   }
 
@@ -93,6 +109,60 @@ async function ensureDatabaseSeeded({ force = false } = {}) {
       if (!exists) {
         await StoreConfig.create({ key: cfg.key, data: cfg.data, updatedBy: "seed" });
       }
+    }
+  }
+
+  // 6. Seed Sample Verified Customer Reviews
+  const reviewCount = await Review.countDocuments();
+  if (force || reviewCount === 0) {
+    const sampleReviews = [
+      {
+        productId: "sku-01",
+        author: "Rohan Verma",
+        email: "rohan@vmind.in",
+        rating: 5,
+        title: "Heavyweight fabric hits differently",
+        comment: "The 240 GSM combed cotton drapes cleanly around the shoulders without feeling boxy in the wrong places. Zero shrinkage after cold wash.",
+        sizePurchased: "L",
+        verifiedPurchase: true
+      },
+      {
+        productId: "sku-01",
+        author: "Arjun Sharma",
+        email: "arjun.sharma@vmind.in",
+        rating: 5,
+        title: "Best everyday black oversized tee",
+        comment: "Collar ribbing stays crisp all day and the stitching around the drop shoulder feels super premium.",
+        sizePurchased: "M",
+        verifiedPurchase: true
+      },
+      {
+        productId: "sku-02",
+        author: "Kabir Mehta",
+        email: "kabir@vmind.in",
+        rating: 5,
+        title: "Insane waffle texture",
+        comment: "Breathable yet structured. Wore it through two flights and it barely creased.",
+        sizePurchased: "L",
+        verifiedPurchase: true
+      },
+      {
+        productId: "sku-03",
+        author: "Neha Rathore",
+        email: "neha@vmind.in",
+        rating: 5,
+        title: "Worth every rupee for winter nights",
+        comment: "The heavy fleece brushed interior is ultra soft and the silhouette sits right at the waist.",
+        sizePurchased: "M",
+        verifiedPurchase: true
+      }
+    ];
+    for (const rev of sampleReviews) {
+      await Review.findOneAndUpdate(
+        { productId: rev.productId, author: rev.author },
+        rev,
+        { upsert: true, new: true }
+      );
     }
   }
 }

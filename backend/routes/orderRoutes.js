@@ -1,8 +1,8 @@
 const express = require("express");
 const Order = require("../models/Order");
 const Product = require("../models/Product");
-const Coupon = require("../models/Coupon");
 const { protect, optionalAuth, requireAdmin } = require("../middleware/auth");
+const { finalizeVerifiedOrder } = require("../utils/orderHelper");
 
 const router = express.Router();
 
@@ -20,7 +20,9 @@ router.post("/", optionalAuth, async (req, res) => {
       state,
       pincode,
       phone,
-      paymentMethod = "cod",
+      paymentMethod = "razorpay",
+      paymentId = "",
+      shippingMethod = "standard",
       discountCode = "",
       items = []
     } = req.body;
@@ -33,101 +35,53 @@ router.post("/", optionalAuth, async (req, res) => {
       });
     }
 
-    if (!Array.isArray(items) || items.length === 0) {
+    if (String(paymentMethod).toLowerCase() === "cod") {
       return res.status(400).json({
         success: false,
-        message: "Order must include at least one product item."
+        message: "Cash on Delivery is disabled. Please complete payment via Razorpay (UPI, Card, or NetBanking)."
       });
     }
 
-    // Resolve trusted product prices & prepare items
-    const resolvedItems = [];
-    let subtotal = 0;
+    const normalizedMethod = ["razorpay", "online", "upi", "card", "netbanking"].includes(paymentMethod)
+      ? paymentMethod
+      : "razorpay";
+    const paymentLabelMap = {
+      razorpay: "Razorpay Online",
+      online: "Prepaid UPI",
+      upi: "Prepaid UPI / QR",
+      card: "Prepaid Credit / Debit Card",
+      netbanking: "Prepaid NetBanking"
+    };
 
-    for (const item of items) {
-      const qty = Math.max(1, parseInt(item.qty || item.quantity || 1, 10));
-      let unitPrice = Number(item.price || 0);
-      let productName = item.name || "Streetwear Apparel";
-      let image = item.image || "";
-
-      if (item.productId) {
-        const dbProduct = await Product.findOne({ id: item.productId });
-        if (dbProduct) {
-          unitPrice = dbProduct.price;
-          productName = dbProduct.name;
-          image = image || dbProduct.primaryImage;
-          if (typeof dbProduct.stock === "number" && dbProduct.stock > 0) {
-            dbProduct.stock = Math.max(0, dbProduct.stock - qty);
-            await dbProduct.save();
-          }
-        }
-      }
-
-      subtotal += unitPrice * qty;
-      resolvedItems.push({
-        productId: item.productId || "",
-        name: productName,
-        size: item.size || "L",
-        qty,
-        price: unitPrice,
-        image
-      });
-    }
-
-    // Apply coupon if present
-    let appliedCode = "";
-    let discountPercent = 0;
-    let discountAmount = 0;
-
-    if (discountCode && discountCode.trim()) {
-      const cleanCode = discountCode.trim().toUpperCase();
-      const coupon = await Coupon.findOne({ code: cleanCode, status: "Active" });
-      if (coupon) {
-        appliedCode = coupon.code;
-        if (coupon.type === "percentage") {
-          discountPercent = coupon.discount;
-          discountAmount = Math.round((subtotal * discountPercent) / 100);
-        }
-        coupon.uses += 1;
-        await coupon.save();
-      }
-    }
-
-    const total = Math.max(0, subtotal - discountAmount);
-    const orderId = `VM-${Math.floor(100000 + Math.random() * 900000)}`;
-    const fullAddress = apartment ? `${address}, ${apartment}` : address;
-
-    const order = await Order.create({
-      id: orderId,
-      user: req.user ? req.user._id : null,
+    const order = await finalizeVerifiedOrder({
+      user: req.user || null,
       customer: fullName,
-      email: email.trim().toLowerCase(),
-      phone: phone || "",
-      city: state ? `${city}, ${state}` : city,
-      state: state || "Rajasthan",
-      pincode: pincode || "302012",
-      address: `${fullAddress}, ${city}${state ? `, ${state}` : ""}${pincode ? ` - ${pincode}` : ""}`,
-      apartment: apartment || "",
-      date: "Just now",
-      items: resolvedItems,
-      subtotal,
-      discountCode: appliedCode,
-      discountPercent,
-      discountAmount,
-      shipping: 0,
-      total,
-      payment: paymentMethod === "online" ? "Prepaid UPI" : "Cash on Delivery",
-      paymentMethod: paymentMethod === "online" ? "online" : "cod",
-      status: "Processing"
+      email,
+      phone,
+      address,
+      apartment,
+      city,
+      state,
+      pincode,
+      shippingMethod,
+      discountCode,
+      items,
+      paymentLabel: paymentLabelMap[normalizedMethod] || "Razorpay Online",
+      paymentMethod: normalizedMethod,
+      paymentStatus: "Paid",
+      paymentId
     });
 
     return res.status(201).json({
       success: true,
-      order: order.toObject()
+      order
     });
   } catch (error) {
     console.error("Create order error:", error);
-    return res.status(500).json({ success: false, message: "Failed to place order." });
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Failed to place order."
+    });
   }
 });
 
@@ -230,6 +184,57 @@ router.patch("/:id/status", protect, requireAdmin, async (req, res) => {
     return res.json({ success: true, order: updated });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Failed to update order status." });
+  }
+});
+
+// PATCH /api/orders/:id/cancel - Customer self-service order cancellation (Processing orders only)
+router.patch("/:id/cancel", protect, async (req, res) => {
+  try {
+    const orderId = req.params.id.trim().toUpperCase();
+    const order = await Order.findOne({ id: orderId });
+
+    if (!order) {
+      return res.status(404).json({ success: false, message: "Order not found." });
+    }
+
+    const isOwner =
+      req.user.role === "admin" ||
+      (order.user && order.user.toString() === req.user._id.toString()) ||
+      order.email === req.user.email;
+
+    if (!isOwner) {
+      return res.status(403).json({ success: false, message: "Not authorized to cancel this order." });
+    }
+
+    if (order.status !== "Processing") {
+      return res.status(400).json({
+        success: false,
+        message: `Orders in '${order.status}' stage cannot be cancelled online.`
+      });
+    }
+
+    order.status = "Cancelled";
+    order.cancellationReason = (req.body?.reason || "Cancelled by customer").trim();
+    order.cancelledAt = new Date();
+    if (order.paymentStatus === "Paid") {
+      order.paymentStatus = "Refunded";
+    }
+    await order.save();
+
+    // Restore product stock
+    for (const item of order.items) {
+      if (item.productId) {
+        await Product.updateOne(
+          { id: item.productId },
+          { $inc: { stock: item.qty || 1 } }
+        );
+      }
+    }
+
+    return res.json({ success: true, order: order.toObject() });
+  } catch (error) {
+    console.error("Cancel order error:", error);
+    return res.status(500).json({ success: false, message: "Failed to cancel order." });
   }
 });
 

@@ -1,7 +1,17 @@
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
 
-const getJwtSecret = () => process.env.JWT_SECRET || "vmind_fashion_super_secret_key_2026";
+const DEV_FALLBACK_JWT_SECRET = "vmind_fashion_super_secret_key_2026";
+
+const getJwtSecret = () => {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 16) {
+    return process.env.JWT_SECRET.trim();
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("FATAL: JWT_SECRET environment variable must be set (min 16 chars) in production.");
+  }
+  return process.env.JWT_SECRET || DEV_FALLBACK_JWT_SECRET;
+};
 
 function signToken(user, expiresIn) {
   return jwt.sign(

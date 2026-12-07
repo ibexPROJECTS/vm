@@ -97,6 +97,11 @@ const orderSchema = new mongoose.Schema(
       type: Number,
       default: 0
     },
+    shippingMethod: {
+      type: String,
+      enum: ["standard", "express"],
+      default: "standard"
+    },
     total: {
       type: Number,
       required: true,
@@ -104,17 +109,48 @@ const orderSchema = new mongoose.Schema(
     },
     payment: {
       type: String,
-      default: "Cash on Delivery"
+      default: "Razorpay Online"
     },
     paymentMethod: {
       type: String,
-      enum: ["cod", "online"],
-      default: "cod"
+      enum: ["razorpay", "online", "upi", "card", "netbanking"],
+      default: "razorpay"
+    },
+    paymentStatus: {
+      type: String,
+      enum: ["Pending", "Paid", "Refunded", "Failed"],
+      default: "Paid"
+    },
+    paymentId: {
+      type: String,
+      default: ""
+    },
+    razorpayOrderId: {
+      type: String,
+      index: true,
+      default: ""
+    },
+    razorpayPaymentId: {
+      type: String,
+      index: true,
+      default: ""
+    },
+    razorpaySignature: {
+      type: String,
+      default: ""
     },
     status: {
       type: String,
       enum: ["Processing", "Shipped", "Delivered", "Cancelled"],
       default: "Processing"
+    },
+    cancellationReason: {
+      type: String,
+      default: ""
+    },
+    cancelledAt: {
+      type: Date,
+      default: null
     },
     awb: {
       type: String,

@@ -42,6 +42,27 @@ const userSchema = new mongoose.Schema(
           month: "long",
           year: "numeric"
         })
+    },
+    wishlist: {
+      type: [String],
+      default: []
+    },
+    addresses: {
+      type: [
+        {
+          label: { type: String, default: "Home" },
+          firstName: { type: String, trim: true, default: "" },
+          lastName: { type: String, trim: true, default: "" },
+          phone: { type: String, trim: true, default: "" },
+          address: { type: String, trim: true, required: true },
+          apartment: { type: String, trim: true, default: "" },
+          city: { type: String, trim: true, required: true },
+          state: { type: String, trim: true, default: "Rajasthan" },
+          pincode: { type: String, trim: true, required: true },
+          isDefault: { type: Boolean, default: false }
+        }
+      ],
+      default: []
     }
   },
   {
