@@ -8,9 +8,12 @@ import { DEFAULT_CATEGORY_SECTION } from "@/data/categories";
 import { DEFAULT_SIZE_GUIDE } from "@/data/sizeGuide";
 import { DEFAULT_HERO_BANNER } from "@/data/heroBanner";
 import { formatPrice } from "@/utils/currency";
-import { getVideoUrl } from "@/utils/media";
+import { getVideoUrl, optimizeMediaUrl } from "@/utils/media";
 import { apiRequest, getAuthToken, setAuthToken, USER_SESSION_KEY } from "@/utils/api";
 import Logo from "@/components/Logo";
+import AdminMediaUploader from "@/components/AdminMediaUploader";
+import { useLoading, createIdempotencyKey } from "@/hooks/useAsyncAction";
+import { LoadingButton, InlineLoader, SkeletonLoader, UploadProgress } from "@/components/LoadingUI";
 import "./admin.css";
 import {
   LayoutDashboard,
@@ -156,13 +159,51 @@ export default function AdminDashboardPage() {
   const [adminUser, setAdminUser] = useState(null);
   const [backendStatus, setBackendStatus] = useState("checking"); // 'checking' | 'connected' | 'unauthenticated' | 'offline'
   const [isAdminLoginOpen, setIsAdminLoginOpen] = useState(false);
-  const [adminCreds, setAdminCreds] = useState({ email: "admin@vmind.in", password: "" });
+  const [adminCreds, setAdminCreds] = useState({ email: "", password: "" });
   const [adminAuthError, setAdminAuthError] = useState("");
 
   // Modals state
   const [isAddProductOpen, setIsAddProductOpen] = useState(false);
+  const [editingProduct, setEditingProduct] = useState(null);
   const [selectedOrderDetails, setSelectedOrderDetails] = useState(null);
   const [isAddCouponOpen, setIsAddCouponOpen] = useState(false);
+  const [mediaStatus, setMediaStatus] = useState(null);
+  const [shippingStatus, setShippingStatus] = useState(null);
+  const [storeSettings, setStoreSettings] = useState({
+    brandName: "V-MIND FASHION",
+    warehouseAddress: "Jaipur, Rajasthan, India",
+    pickupLocation: "",
+    pickupPincode: "",
+    defaultParcelWeightKg: "",
+    defaultLengthCm: "",
+    defaultBreadthCm: "",
+    defaultHeightCm: ""
+  });
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsSavedMsg, setSettingsSavedMsg] = useState("");
+  const [shipmentActionState, setShipmentActionState] = useState({
+    loading: false,
+    error: "",
+    success: "",
+    ambiguousPendingOperation: "",
+    ambiguousOrderId: ""
+  });
+  const [productFormError, setProductFormError] = useState("");
+  const [editFormError, setEditFormError] = useState("");
+  const [couponFormError, setCouponFormError] = useState("");
+  const createProductIdemKeyRef = React.useRef("");
+  const createCouponIdemKeyRef = React.useRef("");
+  const srIdemKeysRef = React.useRef({});
+  const [activeSrAction, setActiveSrAction] = useState("");
+  const { isLoading, runWithLock } = useLoading();
+  const [shipmentMetricsForm, setShipmentMetricsForm] = useState({
+    weightKg: "",
+    lengthCm: "",
+    breadthCm: "",
+    heightCm: "",
+    courierId: ""
+  });
+  const [videoUploadState, setVideoUploadState] = useState({ uploading: false, progress: 0, error: "", result: null });
 
   // New Product Form State
   const [newProduct, setNewProduct] = useState({
@@ -172,6 +213,15 @@ export default function AdminDashboardPage() {
     originalPrice: 1999,
     fabric: "240 GSM 100% Combed Cotton",
     primaryImage: "/products/sku-01/image_1.jpg",
+    primaryImagePublicId: "",
+    hoverImage: "/products/sku-01/image_2.jpg",
+    hoverImagePublicId: "",
+    gallery: ["/products/sku-01/image_1.jpg"],
+    galleryMedia: [{ url: "/products/sku-01/image_1.jpg", publicId: "" }],
+    shippingWeightKg: "",
+    packageLengthCm: "",
+    packageBreadthCm: "",
+    packageHeightCm: "",
     sizes: ["XS", "S", "M", "L", "XL", "XXL"],
     isNew: true,
     isBestseller: false
@@ -208,6 +258,16 @@ export default function AdminDashboardPage() {
         if (cfgRes.config.category_section) setCategorySection({ ...DEFAULT_CATEGORY_SECTION, ...cfgRes.config.category_section });
         if (cfgRes.config.size_guide) setSizeGuide({ ...DEFAULT_SIZE_GUIDE, ...cfgRes.config.size_guide });
         if (Array.isArray(cfgRes.config.nav_links)) setHeaderNavLinks(cfgRes.config.nav_links);
+        if (cfgRes.config.store_settings) {
+          setStoreSettings((prev) => ({
+            ...prev,
+            ...cfgRes.config.store_settings,
+            defaultParcelWeightKg: cfgRes.config.store_settings.defaultParcelWeightKg ?? "",
+            defaultLengthCm: cfgRes.config.store_settings.defaultLengthCm ?? "",
+            defaultBreadthCm: cfgRes.config.store_settings.defaultBreadthCm ?? "",
+            defaultHeightCm: cfgRes.config.store_settings.defaultHeightCm ?? ""
+          }));
+        }
       }
     } catch {
       // ignore partial public read error
@@ -224,10 +284,12 @@ export default function AdminDashboardPage() {
       if (meRes?.success && meRes.user?.role === "admin") {
         setAdminUser(meRes.user);
         setBackendStatus("connected");
-        const [ordersRes, couponsRes, contactRes] = await Promise.all([
+        const [ordersRes, couponsRes, contactRes, mediaRes, shipRes] = await Promise.all([
           apiRequest("/orders"),
           apiRequest("/coupons"),
-          apiRequest("/contact")
+          apiRequest("/contact"),
+          apiRequest("/media/status").catch(() => null),
+          apiRequest("/shipping/status").catch(() => null)
         ]);
         if (ordersRes?.success && Array.isArray(ordersRes.orders)) {
           setOrders(ordersRes.orders);
@@ -239,6 +301,12 @@ export default function AdminDashboardPage() {
         }
         if (contactRes?.success && Array.isArray(contactRes.inquiries)) {
           setInquiries(contactRes.inquiries);
+        }
+        if (mediaRes?.success) {
+          setMediaStatus(mediaRes);
+        }
+        if (shipRes?.success) {
+          setShippingStatus(shipRes);
         }
       } else {
         setBackendStatus("unauthenticated");
@@ -287,31 +355,38 @@ export default function AdminDashboardPage() {
     loadAdminBackendData();
   }, []);
 
-  const handleAdminSignIn = async (e, useDefaultAdmin = false) => {
+  const handleAdminSignIn = async (e) => {
     if (e) e.preventDefault();
     setAdminAuthError("");
-    const email = useDefaultAdmin ? "admin@vmind.in" : adminCreds.email;
-    const password = useDefaultAdmin ? "VmindAdmin2026!" : adminCreds.password;
+    const email = adminCreds.email.trim();
+    const password = adminCreds.password;
 
-    try {
-      const res = await apiRequest("/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ email, password })
-      });
-      if (res?.success && res.token) {
-        if (res.user?.role !== "admin") {
-          setAdminAuthError("This account does not have admin privileges.");
-          return;
-        }
-        setAuthToken(res.token);
-        localStorage.setItem(USER_SESSION_KEY, JSON.stringify(res.user));
-        setAdminUser(res.user);
-        setIsAdminLoginOpen(false);
-        await loadAdminBackendData();
-      }
-    } catch (err) {
-      setAdminAuthError(err.message || "Admin authentication failed.");
+    if (!email || !password) {
+      setAdminAuthError("Please enter your administrator email and password.");
+      return;
     }
+
+    await runWithLock("admin_login", async () => {
+      try {
+        const res = await apiRequest("/auth/login", {
+          method: "POST",
+          body: JSON.stringify({ email, password })
+        });
+        if (res?.success && res.token) {
+          if (res.user?.role !== "admin") {
+            setAdminAuthError("This account does not have admin privileges.");
+            return;
+          }
+          setAuthToken(res.token);
+          localStorage.setItem(USER_SESSION_KEY, JSON.stringify(res.user));
+          setAdminUser(res.user);
+          setIsAdminLoginOpen(false);
+          await loadAdminBackendData();
+        }
+      } catch (err) {
+        setAdminAuthError(err.message || "Admin authentication failed.");
+      }
+    });
   };
 
   const handleSetTheme = (themeName) => {
@@ -331,35 +406,40 @@ export default function AdminDashboardPage() {
 
   const handleSaveCategories = async (e) => {
     if (e) e.preventDefault();
-    try {
-      localStorage.setItem("vmind_category_section", JSON.stringify(categorySection));
-      window.dispatchEvent(new Event("vmind_categories_updated"));
-      if (backendStatus === "connected") {
-        await apiRequest("/config/category_section", {
-          method: "PUT",
-          body: JSON.stringify({ data: categorySection })
-        });
-      }
-      setCategorySavedToast(true);
-      setTimeout(() => setCategorySavedToast(false), 3500);
-    } catch (err) {
-      console.error("Failed to save category section", err);
-    }
-  };
-
-  const handleResetCategories = async () => {
-    if (confirm("Reset the category showcase tiles to the original 4 defaults?")) {
-      setCategorySection(DEFAULT_CATEGORY_SECTION);
+    await runWithLock("cms_cat_save", async () => {
       try {
-        localStorage.setItem("vmind_category_section", JSON.stringify(DEFAULT_CATEGORY_SECTION));
+        localStorage.setItem("vmind_category_section", JSON.stringify(categorySection));
         window.dispatchEvent(new Event("vmind_categories_updated"));
         if (backendStatus === "connected") {
-          await apiRequest("/config/category_section/reset", { method: "POST" });
+          await apiRequest("/config/category_section", {
+            method: "PUT",
+            body: JSON.stringify({ data: categorySection })
+          });
         }
         setCategorySavedToast(true);
         setTimeout(() => setCategorySavedToast(false), 3500);
-      } catch (err) {}
-    }
+      } catch (err) {
+        alert(err.message || "Failed to save category section.");
+      }
+    });
+  };
+
+  const handleResetCategories = async () => {
+    if (!confirm("Reset the category showcase tiles to the original 4 defaults?")) return;
+    await runWithLock("cms_cat_reset", async () => {
+      try {
+        if (backendStatus === "connected") {
+          await apiRequest("/config/category_section/reset", { method: "POST" });
+        }
+        setCategorySection(DEFAULT_CATEGORY_SECTION);
+        localStorage.setItem("vmind_category_section", JSON.stringify(DEFAULT_CATEGORY_SECTION));
+        window.dispatchEvent(new Event("vmind_categories_updated"));
+        setCategorySavedToast(true);
+        setTimeout(() => setCategorySavedToast(false), 3500);
+      } catch (err) {
+        alert(err.message || "Failed to reset category section.");
+      }
+    });
   };
 
   const handleUpdateTile = (index, field, value) => {
@@ -393,35 +473,40 @@ export default function AdminDashboardPage() {
 
   const handleSaveSizeGuide = async (e) => {
     if (e) e.preventDefault();
-    try {
-      localStorage.setItem("vmind_size_guide", JSON.stringify(sizeGuide));
-      window.dispatchEvent(new Event("vmind_sizeguide_updated"));
-      if (backendStatus === "connected") {
-        await apiRequest("/config/size_guide", {
-          method: "PUT",
-          body: JSON.stringify({ data: sizeGuide })
-        });
-      }
-      setSizeGuideSavedToast(true);
-      setTimeout(() => setSizeGuideSavedToast(false), 3500);
-    } catch (err) {
-      console.error("Failed to save size guide", err);
-    }
-  };
-
-  const handleResetSizeGuide = async () => {
-    if (confirm("Reset the garment size chart to the original streetwear defaults?")) {
-      setSizeGuide(DEFAULT_SIZE_GUIDE);
+    await runWithLock("cms_size_save", async () => {
       try {
-        localStorage.setItem("vmind_size_guide", JSON.stringify(DEFAULT_SIZE_GUIDE));
+        localStorage.setItem("vmind_size_guide", JSON.stringify(sizeGuide));
         window.dispatchEvent(new Event("vmind_sizeguide_updated"));
         if (backendStatus === "connected") {
-          await apiRequest("/config/size_guide/reset", { method: "POST" });
+          await apiRequest("/config/size_guide", {
+            method: "PUT",
+            body: JSON.stringify({ data: sizeGuide })
+          });
         }
         setSizeGuideSavedToast(true);
         setTimeout(() => setSizeGuideSavedToast(false), 3500);
-      } catch (err) {}
-    }
+      } catch (err) {
+        alert(err.message || "Failed to save size guide.");
+      }
+    });
+  };
+
+  const handleResetSizeGuide = async () => {
+    if (!confirm("Reset the garment size chart to the original streetwear defaults?")) return;
+    await runWithLock("cms_size_reset", async () => {
+      try {
+        if (backendStatus === "connected") {
+          await apiRequest("/config/size_guide/reset", { method: "POST" });
+        }
+        setSizeGuide(DEFAULT_SIZE_GUIDE);
+        localStorage.setItem("vmind_size_guide", JSON.stringify(DEFAULT_SIZE_GUIDE));
+        window.dispatchEvent(new Event("vmind_sizeguide_updated"));
+        setSizeGuideSavedToast(true);
+        setTimeout(() => setSizeGuideSavedToast(false), 3500);
+      } catch (err) {
+        alert(err.message || "Failed to reset size guide.");
+      }
+    });
   };
 
   const handleUpdateSizeRow = (index, field, value) => {
@@ -446,35 +531,40 @@ export default function AdminDashboardPage() {
 
   const handleSaveNav = async (e) => {
     if (e) e.preventDefault();
-    try {
-      localStorage.setItem("vmind_nav_links", JSON.stringify(headerNavLinks));
-      window.dispatchEvent(new Event("vmind_nav_updated"));
-      if (backendStatus === "connected") {
-        await apiRequest("/config/nav_links", {
-          method: "PUT",
-          body: JSON.stringify({ data: headerNavLinks })
-        });
-      }
-      setNavSavedToast(true);
-      setTimeout(() => setNavSavedToast(false), 3500);
-    } catch (err) {
-      console.error("Failed to save navigation links", err);
-    }
-  };
-
-  const handleResetNav = async () => {
-    if (confirm("Reset the navigation bar menu links to the default catalog links?")) {
-      setHeaderNavLinks(NAV_LINKS);
+    await runWithLock("cms_nav_save", async () => {
       try {
-        localStorage.setItem("vmind_nav_links", JSON.stringify(NAV_LINKS));
+        localStorage.setItem("vmind_nav_links", JSON.stringify(headerNavLinks));
         window.dispatchEvent(new Event("vmind_nav_updated"));
         if (backendStatus === "connected") {
-          await apiRequest("/config/nav_links/reset", { method: "POST" });
+          await apiRequest("/config/nav_links", {
+            method: "PUT",
+            body: JSON.stringify({ data: headerNavLinks })
+          });
         }
         setNavSavedToast(true);
         setTimeout(() => setNavSavedToast(false), 3500);
-      } catch (err) {}
-    }
+      } catch (err) {
+        alert(err.message || "Failed to save navigation links.");
+      }
+    });
+  };
+
+  const handleResetNav = async () => {
+    if (!confirm("Reset the navigation bar menu links to the default catalog links?")) return;
+    await runWithLock("cms_nav_reset", async () => {
+      try {
+        if (backendStatus === "connected") {
+          await apiRequest("/config/nav_links/reset", { method: "POST" });
+        }
+        setHeaderNavLinks(NAV_LINKS);
+        localStorage.setItem("vmind_nav_links", JSON.stringify(NAV_LINKS));
+        window.dispatchEvent(new Event("vmind_nav_updated"));
+        setNavSavedToast(true);
+        setTimeout(() => setNavSavedToast(false), 3500);
+      } catch (err) {
+        alert(err.message || "Failed to reset navigation links.");
+      }
+    });
   };
 
   const handleUpdateNavLink = (index, field, value) => {
@@ -502,68 +592,78 @@ export default function AdminDashboardPage() {
 
   const handleSaveHero = async (e) => {
     if (e) e.preventDefault();
-    try {
-      localStorage.setItem("vmind_hero_banner", JSON.stringify(heroBanner));
-      window.dispatchEvent(new Event("vmind_hero_updated"));
-      if (backendStatus === "connected") {
-        await apiRequest("/config/hero_banner", {
-          method: "PUT",
-          body: JSON.stringify({ data: heroBanner })
-        });
-      }
-      setHeroSavedToast(true);
-      setTimeout(() => setHeroSavedToast(false), 3500);
-    } catch (err) {
-      console.error("Failed to save hero banner", err);
-    }
-  };
-
-  const handleResetHero = async () => {
-    if (confirm("Reset the hero video banner to the default 'NOW LIVE: NEW ARRIVALS' content?")) {
-      setHeroBanner(DEFAULT_HERO_BANNER);
+    await runWithLock("cms_hero_save", async () => {
       try {
-        localStorage.setItem("vmind_hero_banner", JSON.stringify(DEFAULT_HERO_BANNER));
+        localStorage.setItem("vmind_hero_banner", JSON.stringify(heroBanner));
         window.dispatchEvent(new Event("vmind_hero_updated"));
         if (backendStatus === "connected") {
-          await apiRequest("/config/hero_banner/reset", { method: "POST" });
+          await apiRequest("/config/hero_banner", {
+            method: "PUT",
+            body: JSON.stringify({ data: heroBanner })
+          });
         }
         setHeroSavedToast(true);
         setTimeout(() => setHeroSavedToast(false), 3500);
-      } catch (err) {}
-    }
+      } catch (err) {
+        alert(err.message || "Failed to save hero banner.");
+      }
+    });
+  };
+
+  const handleResetHero = async () => {
+    if (!confirm("Reset the hero video banner to the default 'NOW LIVE: NEW ARRIVALS' content?")) return;
+    await runWithLock("cms_hero_reset", async () => {
+      try {
+        if (backendStatus === "connected") {
+          await apiRequest("/config/hero_banner/reset", { method: "POST" });
+        }
+        setHeroBanner(DEFAULT_HERO_BANNER);
+        localStorage.setItem("vmind_hero_banner", JSON.stringify(DEFAULT_HERO_BANNER));
+        window.dispatchEvent(new Event("vmind_hero_updated"));
+        setHeroSavedToast(true);
+        setTimeout(() => setHeroSavedToast(false), 3500);
+      } catch (err) {
+        alert(err.message || "Failed to reset hero banner.");
+      }
+    });
   };
 
   const handleSaveBanner = async (e) => {
     if (e) e.preventDefault();
-    try {
-      localStorage.setItem("vmind_campaign_banner", JSON.stringify(campaignBanner));
-      window.dispatchEvent(new Event("vmind_banner_updated"));
-      if (backendStatus === "connected") {
-        await apiRequest("/config/campaign_banner", {
-          method: "PUT",
-          body: JSON.stringify({ data: campaignBanner })
-        });
-      }
-      setBannerSavedToast(true);
-      setTimeout(() => setBannerSavedToast(false), 3500);
-    } catch (err) {
-      console.error("Failed to save campaign banner", err);
-    }
-  };
-
-  const handleResetBanner = async () => {
-    if (confirm("Reset the seasonal banner to the original Winter Collection '26 defaults?")) {
-      setCampaignBanner(DEFAULT_CAMPAIGN_BANNER);
+    await runWithLock("cms_banner_save", async () => {
       try {
-        localStorage.setItem("vmind_campaign_banner", JSON.stringify(DEFAULT_CAMPAIGN_BANNER));
+        localStorage.setItem("vmind_campaign_banner", JSON.stringify(campaignBanner));
         window.dispatchEvent(new Event("vmind_banner_updated"));
         if (backendStatus === "connected") {
-          await apiRequest("/config/campaign_banner/reset", { method: "POST" });
+          await apiRequest("/config/campaign_banner", {
+            method: "PUT",
+            body: JSON.stringify({ data: campaignBanner })
+          });
         }
         setBannerSavedToast(true);
         setTimeout(() => setBannerSavedToast(false), 3500);
-      } catch (err) {}
-    }
+      } catch (err) {
+        alert(err.message || "Failed to save campaign banner.");
+      }
+    });
+  };
+
+  const handleResetBanner = async () => {
+    if (!confirm("Reset the seasonal banner to the original Winter Collection '26 defaults?")) return;
+    await runWithLock("cms_banner_reset", async () => {
+      try {
+        if (backendStatus === "connected") {
+          await apiRequest("/config/campaign_banner/reset", { method: "POST" });
+        }
+        setCampaignBanner(DEFAULT_CAMPAIGN_BANNER);
+        localStorage.setItem("vmind_campaign_banner", JSON.stringify(DEFAULT_CAMPAIGN_BANNER));
+        window.dispatchEvent(new Event("vmind_banner_updated"));
+        setBannerSavedToast(true);
+        setTimeout(() => setBannerSavedToast(false), 3500);
+      } catch (err) {
+        alert(err.message || "Failed to reset campaign banner.");
+      }
+    });
   };
 
   const saveProducts = (updated) => {
@@ -625,119 +725,454 @@ export default function AdminDashboardPage() {
     );
   }, [products, searchQuery]);
 
+  const resetNewProductForm = () => {
+    setNewProduct({
+      name: "",
+      category: "t-shirts",
+      price: 1499,
+      originalPrice: 1999,
+      fabric: "240 GSM 100% Combed Cotton",
+      primaryImage: "/products/sku-01/image_1.jpg",
+      primaryImagePublicId: "",
+      hoverImage: "/products/sku-01/image_2.jpg",
+      hoverImagePublicId: "",
+      gallery: ["/products/sku-01/image_1.jpg"],
+      galleryMedia: [{ url: "/products/sku-01/image_1.jpg", publicId: "" }],
+      shippingWeightKg: "",
+      packageLengthCm: "",
+      packageBreadthCm: "",
+      packageHeightCm: "",
+      sizes: ["XS", "S", "M", "L", "XL", "XXL"],
+      isNew: true,
+      isBestseller: false
+    });
+  };
+
   const handleCreateProduct = async (e) => {
     e.preventDefault();
-    if (backendStatus === "connected") {
-      try {
-        const res = await apiRequest("/products", {
-          method: "POST",
-          body: JSON.stringify(newProduct)
-        });
-        if (res?.success && res.product) {
-          const updated = [res.product, ...products];
-          saveProducts(updated);
-          window.dispatchEvent(new Event("vmind_products_updated"));
-          setIsAddProductOpen(false);
-          return;
-        }
-      } catch (err) {
-        alert(err.message || "Failed to save product to MongoDB");
-      }
+    setProductFormError("");
+    if (!createProductIdemKeyRef.current) {
+      createProductIdemKeyRef.current = createIdempotencyKey("prod");
     }
 
-    const id = `sku-${String(products.length + 1).padStart(2, "0")}`;
-    const productToAdd = {
-      ...newProduct,
-      id,
-      slug: newProduct.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
-      rating: 4.9,
-      reviewsCount: 1,
-      gallery: [newProduct.primaryImage]
-    };
-    const updated = [productToAdd, ...products];
-    saveProducts(updated);
-    window.dispatchEvent(new Event("vmind_products_updated"));
-    setIsAddProductOpen(false);
+    await runWithLock("product_create", async () => {
+      if (backendStatus === "connected") {
+        try {
+          const res = await apiRequest("/products", {
+            method: "POST",
+            headers: { "X-Idempotency-Key": createProductIdemKeyRef.current },
+            body: JSON.stringify(newProduct)
+          });
+          if (res?.success && res.product) {
+            const updated = res.idempotent
+              ? products
+              : [res.product, ...products.filter((p) => p.id !== res.product.id)];
+            saveProducts(updated);
+            window.dispatchEvent(new Event("vmind_products_updated"));
+            createProductIdemKeyRef.current = "";
+            setIsAddProductOpen(false);
+            resetNewProductForm();
+            return;
+          }
+        } catch (err) {
+          setProductFormError(err.message || "Failed to save product to MongoDB. Your entries are preserved.");
+          return;
+        }
+      }
+
+      const id = `sku-${String(products.length + 1).padStart(2, "0")}`;
+      const productToAdd = {
+        ...newProduct,
+        id,
+        slug: newProduct.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+        rating: 4.9,
+        reviewsCount: 1,
+        gallery:
+          Array.isArray(newProduct.gallery) && newProduct.gallery.length > 0
+            ? newProduct.gallery
+            : [newProduct.primaryImage]
+      };
+      const updated = [productToAdd, ...products];
+      saveProducts(updated);
+      window.dispatchEvent(new Event("vmind_products_updated"));
+      createProductIdemKeyRef.current = "";
+      setIsAddProductOpen(false);
+      resetNewProductForm();
+    });
+  };
+
+  const handleOpenEditProduct = (product) => {
+    setEditFormError("");
+    const normalizedGalleryMedia =
+      Array.isArray(product.galleryMedia) && product.galleryMedia.length > 0
+        ? product.galleryMedia
+        : Array.isArray(product.gallery) && product.gallery.length > 0
+        ? product.gallery.map((url) => ({ url, publicId: "" }))
+        : product.primaryImage
+        ? [{ url: product.primaryImage, publicId: product.primaryImagePublicId || "" }]
+        : [];
+
+    setEditingProduct({
+      ...product,
+      galleryMedia: normalizedGalleryMedia,
+      gallery: normalizedGalleryMedia.map((m) => m.url)
+    });
+  };
+
+  const handleSaveEditedProduct = async (e) => {
+    e.preventDefault();
+    if (!editingProduct) return;
+    setEditFormError("");
+
+    await runWithLock(`product_update:${editingProduct.id}`, async () => {
+      if (backendStatus === "connected") {
+        try {
+          const res = await apiRequest(`/products/${editingProduct.id}`, {
+            method: "PUT",
+            body: JSON.stringify({
+              name: editingProduct.name,
+              subtitle: editingProduct.subtitle,
+              category: editingProduct.category,
+              price: editingProduct.price,
+              originalPrice: editingProduct.originalPrice,
+              fabric: editingProduct.fabric,
+              primaryImage: editingProduct.primaryImage,
+              primaryImagePublicId: editingProduct.primaryImagePublicId || "",
+              hoverImage: editingProduct.hoverImage || editingProduct.primaryImage,
+              hoverImagePublicId: editingProduct.hoverImagePublicId || "",
+              gallery: editingProduct.gallery,
+              galleryMedia: editingProduct.galleryMedia,
+              shippingWeightKg: editingProduct.shippingWeightKg === "" ? null : editingProduct.shippingWeightKg,
+              packageLengthCm: editingProduct.packageLengthCm === "" ? null : editingProduct.packageLengthCm,
+              packageBreadthCm: editingProduct.packageBreadthCm === "" ? null : editingProduct.packageBreadthCm,
+              packageHeightCm: editingProduct.packageHeightCm === "" ? null : editingProduct.packageHeightCm,
+              isNew: Boolean(editingProduct.isNew),
+              isBestseller: Boolean(editingProduct.isBestseller),
+              stock: editingProduct.stock
+            })
+          });
+          if (res?.success && res.product) {
+            const updated = products.map((p) => (p.id === editingProduct.id ? res.product : p));
+            saveProducts(updated);
+            window.dispatchEvent(new Event("vmind_products_updated"));
+            setEditingProduct(null);
+            return;
+          }
+        } catch (err) {
+          setEditFormError(err.message || "Failed to update product in MongoDB. Your changes are preserved.");
+          return;
+        }
+      }
+
+      const updated = products.map((p) => (p.id === editingProduct.id ? editingProduct : p));
+      saveProducts(updated);
+      window.dispatchEvent(new Event("vmind_products_updated"));
+      setEditingProduct(null);
+    });
+  };
+
+  const handleVideoFileUpload = async (file) => {
+    if (!file) return;
+    await runWithLock("video_upload", async () => {
+      const allowedVideoTypes = ["video/mp4", "video/webm", "video/quicktime"];
+      if (!allowedVideoTypes.includes(file.type.toLowerCase())) {
+        setVideoUploadState({
+          uploading: false,
+          progress: 0,
+          error: "Unsupported video format. Please upload MP4, WebM, or MOV.",
+          result: null
+        });
+        return;
+      }
+      if (file.size > 50 * 1024 * 1024) {
+        setVideoUploadState({
+          uploading: false,
+          progress: 0,
+          error: "Video exceeds the 50 MB size limit.",
+          result: null
+        });
+        return;
+      }
+
+      setVideoUploadState({ uploading: true, progress: 0, error: "", result: null });
+      try {
+        const sigRes = await apiRequest("/media/signature", {
+          method: "POST",
+          body: JSON.stringify({
+            resourceType: "video",
+            folder: "vmind/videos",
+            mimeType: file.type,
+            fileSize: file.size
+          })
+        });
+
+        const uploaded = await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          const formData = new FormData();
+          formData.append("file", file);
+          formData.append("api_key", sigRes.apiKey);
+          formData.append("timestamp", String(sigRes.timestamp));
+          formData.append("signature", sigRes.signature);
+          formData.append("folder", sigRes.folder);
+          formData.append("allowed_formats", sigRes.allowedFormats.join(","));
+
+          xhr.open("POST", sigRes.uploadUrl, true);
+          xhr.upload.onprogress = (evt) => {
+            if (evt.lengthComputable) {
+              setVideoUploadState((prev) => ({
+                ...prev,
+                progress: Math.round((evt.loaded / evt.total) * 100)
+              }));
+            }
+          };
+          xhr.onload = () => {
+            try {
+              const parsed = JSON.parse(xhr.responseText || "{}");
+              if (xhr.status >= 200 && xhr.status < 300 && parsed.secure_url && parsed.public_id) {
+                resolve(parsed);
+              } else {
+                reject(new Error(parsed?.error?.message || "Cloudinary video upload failed."));
+              }
+            } catch {
+              reject(new Error("Invalid response from Cloudinary video upload."));
+            }
+          };
+          xhr.onerror = () => reject(new Error("Network error during video upload."));
+          xhr.send(formData);
+        });
+
+        const verified = await apiRequest("/media/validate", {
+          method: "POST",
+          body: JSON.stringify({
+            secureUrl: uploaded.secure_url,
+            publicId: uploaded.public_id,
+            resourceType: "video",
+            format: uploaded.format,
+            bytes: uploaded.bytes
+          })
+        });
+
+        setVideoUploadState({
+          uploading: false,
+          progress: 100,
+          error: "",
+          result: verified.asset
+        });
+      } catch (err) {
+        setVideoUploadState({
+          uploading: false,
+          progress: 0,
+          error: err.message || "Video upload failed.",
+          result: null
+        });
+      }
+    });
   };
 
   const handleDeleteProduct = async (id) => {
-    if (confirm("Are you sure you want to remove this product from the catalog?")) {
+    if (!confirm("Are you sure you want to remove this product from the catalog?")) return;
+    await runWithLock(`product_delete:${id}`, async () => {
       if (backendStatus === "connected") {
         try {
           await apiRequest(`/products/${id}`, { method: "DELETE" });
         } catch (err) {
-          console.error("Failed to delete product from backend:", err);
+          alert(err.message || "Failed to delete product from backend.");
+          return;
         }
       }
       const updated = products.filter((p) => p.id !== id);
       saveProducts(updated);
       window.dispatchEvent(new Event("vmind_products_updated"));
-    }
+    });
+  };
+
+  const getShipmentStatusClass = (shipmentStatus = "Not Created") => {
+    const slug = String(shipmentStatus || "Not Created").toLowerCase().replace(/\s+/g, "-");
+    return `sr-status-pill sr-status-${slug}`;
+  };
+
+  const openOrderDetailsModal = (ord) => {
+    setSelectedOrderDetails(ord);
+    setShipmentActionState({
+      loading: false,
+      error: "",
+      success: "",
+      ambiguousPendingOperation: "",
+      ambiguousOrderId: ""
+    });
+    setShipmentMetricsForm({
+      weightKg: ord.shiprocket?.weightKg ?? storeSettings.defaultParcelWeightKg ?? "",
+      lengthCm: ord.shiprocket?.lengthCm ?? storeSettings.defaultLengthCm ?? "",
+      breadthCm: ord.shiprocket?.breadthCm ?? storeSettings.defaultBreadthCm ?? "",
+      heightCm: ord.shiprocket?.heightCm ?? storeSettings.defaultHeightCm ?? "",
+      courierId: ord.shiprocket?.courierId ?? ""
+    });
+  };
+
+  const handleShiprocketAction = async (orderId, endpointSuffix, bodyPayload = {}, successMessage = "Updated") => {
+    await runWithLock(`sr:${orderId}`, async () => {
+      const actionKey = `${orderId}:${endpointSuffix}`;
+      if (!srIdemKeysRef.current[actionKey]) {
+        srIdemKeysRef.current[actionKey] = createIdempotencyKey(`sr_${endpointSuffix}_${orderId}`);
+      }
+      setActiveSrAction(actionKey);
+      setShipmentActionState({
+        loading: true,
+        error: "",
+        success: "",
+        ambiguousPendingOperation: "",
+        ambiguousOrderId: ""
+      });
+      try {
+        const res = await apiRequest(`/shipping/orders/${encodeURIComponent(orderId)}/${endpointSuffix}`, {
+          method: "POST",
+          headers: { "X-Idempotency-Key": srIdemKeysRef.current[actionKey] },
+          body: JSON.stringify(bodyPayload)
+        });
+        if (res?.order) {
+          setOrders((prev) => prev.map((o) => (o.id === orderId ? res.order : o)));
+          setSelectedOrderDetails(res.order);
+        }
+        delete srIdemKeysRef.current[actionKey];
+        setShipmentActionState({
+          loading: false,
+          error: "",
+          success: res?.idempotent ? `${successMessage} (already up to date)` : successMessage,
+          ambiguousPendingOperation: "",
+          ambiguousOrderId: ""
+        });
+      } catch (err) {
+        const pendingOp =
+          err.data?.ambiguousPendingOperation ||
+          ((endpointSuffix === "label" || endpointSuffix === "manifest") &&
+          (err.data?.recoverable || err.isTimeout)
+            ? endpointSuffix
+            : "");
+        setShipmentActionState({
+          loading: false,
+          error: err.message || "Shiprocket operation failed.",
+          success: "",
+          ambiguousPendingOperation: pendingOp,
+          ambiguousOrderId: pendingOp ? orderId : ""
+        });
+      } finally {
+        setActiveSrAction("");
+      }
+    });
+  };
+
+  const handleSaveStoreSettings = async (e) => {
+    e.preventDefault();
+    await runWithLock("settings_save", async () => {
+      setSettingsSaving(true);
+      setSettingsSavedMsg("");
+      try {
+        const payload = {
+          ...storeSettings,
+          defaultParcelWeightKg: storeSettings.defaultParcelWeightKg ? Number(storeSettings.defaultParcelWeightKg) : null,
+          defaultLengthCm: storeSettings.defaultLengthCm ? Number(storeSettings.defaultLengthCm) : null,
+          defaultBreadthCm: storeSettings.defaultBreadthCm ? Number(storeSettings.defaultBreadthCm) : null,
+          defaultHeightCm: storeSettings.defaultHeightCm ? Number(storeSettings.defaultHeightCm) : null
+        };
+        const res = await apiRequest("/config/store_settings", {
+          method: "PUT",
+          body: JSON.stringify({ data: payload })
+        });
+        if (res?.success) {
+          const shipRes = await apiRequest("/shipping/status").catch(() => null);
+          if (shipRes?.success) setShippingStatus(shipRes);
+          setSettingsSavedMsg("Fulfillment & parcel defaults saved to MongoDB.");
+          setTimeout(() => setSettingsSavedMsg(""), 3000);
+        }
+      } catch (err) {
+        alert(err.message || "Failed to save store fulfillment settings.");
+      } finally {
+        setSettingsSaving(false);
+      }
+    });
   };
 
   const handleUpdateOrderStatus = async (orderId, newStatus) => {
-    if (backendStatus === "connected") {
-      try {
-        await apiRequest(`/orders/${orderId}/status`, {
-          method: "PATCH",
-          body: JSON.stringify({ status: newStatus })
-        });
-      } catch (err) {
-        console.error("Failed to update order status in backend:", err);
+    await runWithLock(`order_status:${orderId}`, async () => {
+      let updatedOrder = null;
+      if (backendStatus === "connected") {
+        try {
+          const res = await apiRequest(`/orders/${orderId}/status`, {
+            method: "PATCH",
+            body: JSON.stringify({ status: newStatus })
+          });
+          updatedOrder = res?.order || null;
+        } catch (err) {
+          alert(err.message || "Failed to update order status in backend.");
+          return;
+        }
       }
-    }
-    const updated = orders.map((o) =>
-      o.id === orderId ? { ...o, status: newStatus } : o
-    );
-    saveOrders(updated);
-    if (selectedOrderDetails?.id === orderId) {
-      setSelectedOrderDetails({ ...selectedOrderDetails, status: newStatus });
-    }
+      const updated = orders.map((o) =>
+        o.id === orderId ? (updatedOrder ? updatedOrder : { ...o, status: newStatus }) : o
+      );
+      saveOrders(updated);
+      if (selectedOrderDetails?.id === orderId) {
+        setSelectedOrderDetails(updatedOrder || { ...selectedOrderDetails, status: newStatus });
+      }
+    });
   };
 
   const handleCreateCoupon = async (e) => {
     e.preventDefault();
     if (!newCoupon.code.trim()) return;
-    if (backendStatus === "connected") {
-      try {
-        const res = await apiRequest("/coupons", {
-          method: "POST",
-          body: JSON.stringify(newCoupon)
-        });
-        if (res?.success && res.coupon) {
-          saveCoupons([res.coupon, ...coupons]);
-          setNewCoupon({ code: "", discount: 10, type: "percentage" });
-          setIsAddCouponOpen(false);
+    setCouponFormError("");
+    if (!createCouponIdemKeyRef.current) {
+      createCouponIdemKeyRef.current = createIdempotencyKey("coupon");
+    }
+
+    await runWithLock("coupon_create", async () => {
+      if (backendStatus === "connected") {
+        try {
+          const res = await apiRequest("/coupons", {
+            method: "POST",
+            headers: { "X-Idempotency-Key": createCouponIdemKeyRef.current },
+            body: JSON.stringify(newCoupon)
+          });
+          if (res?.success && res.coupon) {
+            saveCoupons(res.idempotent ? coupons : [res.coupon, ...coupons]);
+            createCouponIdemKeyRef.current = "";
+            setNewCoupon({ code: "", discount: 10, type: "percentage" });
+            setIsAddCouponOpen(false);
+            return;
+          }
+        } catch (err) {
+          setCouponFormError(err.message || "Failed to create coupon in MongoDB");
           return;
         }
-      } catch (err) {
-        alert(err.message || "Failed to create coupon in MongoDB");
-        return;
       }
-    }
-    const couponToAdd = {
-      code: newCoupon.code.trim().toUpperCase(),
-      discount: parseInt(newCoupon.discount, 10),
-      type: newCoupon.type,
-      uses: 0,
-      status: "Active"
-    };
-    const updated = [couponToAdd, ...coupons];
-    saveCoupons(updated);
-    setNewCoupon({ code: "", discount: 10, type: "percentage" });
-    setIsAddCouponOpen(false);
+      const couponToAdd = {
+        code: newCoupon.code.trim().toUpperCase(),
+        discount: parseInt(newCoupon.discount, 10),
+        type: newCoupon.type,
+        uses: 0,
+        status: "Active"
+      };
+      const updated = [couponToAdd, ...coupons];
+      saveCoupons(updated);
+      createCouponIdemKeyRef.current = "";
+      setNewCoupon({ code: "", discount: 10, type: "percentage" });
+      setIsAddCouponOpen(false);
+    });
   };
 
   const handleDeleteCoupon = async (code) => {
-    if (backendStatus === "connected") {
-      try {
-        await apiRequest(`/coupons/${encodeURIComponent(code)}`, { method: "DELETE" });
-      } catch (err) {
-        console.error("Failed to delete coupon from backend:", err);
+    await runWithLock(`coupon_delete:${code}`, async () => {
+      if (backendStatus === "connected") {
+        try {
+          await apiRequest(`/coupons/${encodeURIComponent(code)}`, { method: "DELETE" });
+        } catch (err) {
+          alert(err.message || "Failed to delete coupon from backend.");
+          return;
+        }
       }
-    }
-    const updated = coupons.filter((c) => c.code !== code);
-    saveCoupons(updated);
+      const updated = coupons.filter((c) => c.code !== code);
+      saveCoupons(updated);
+    });
   };
 
   return (
@@ -920,58 +1355,78 @@ export default function AdminDashboardPage() {
             </div>
 
             {activeTab === "herobanner" && (
-              <button
+              <LoadingButton
+                type="button"
                 onClick={handleSaveHero}
+                loading={isLoading("cms_hero_save")}
+                loadingText="Publishing..."
                 className="admin-pill-btn"
               >
                 <Save style={{ width: "14px", height: "14px" }} />
                 <span>Publish Hero Banner</span>
-              </button>
+              </LoadingButton>
             )}
 
             {activeTab === "navigation" && (
-              <button
+              <LoadingButton
+                type="button"
                 onClick={handleSaveNav}
+                loading={isLoading("cms_nav_save")}
+                loadingText="Publishing..."
                 className="admin-pill-btn"
               >
                 <Save style={{ width: "14px", height: "14px" }} />
                 <span>Publish Navigation</span>
-              </button>
+              </LoadingButton>
             )}
 
             {activeTab === "campaign" && (
-              <button
+              <LoadingButton
+                type="button"
                 onClick={handleSaveBanner}
+                loading={isLoading("cms_banner_save")}
+                loadingText="Publishing..."
                 className="admin-pill-btn"
               >
                 <Save style={{ width: "14px", height: "14px" }} />
                 <span>Publish to Store</span>
-              </button>
+              </LoadingButton>
             )}
 
             {activeTab === "categories" && (
-              <button
+              <LoadingButton
+                type="button"
                 onClick={handleSaveCategories}
+                loading={isLoading("cms_cat_save")}
+                loadingText="Publishing..."
                 className="admin-pill-btn"
               >
                 <Save style={{ width: "14px", height: "14px" }} />
                 <span>Publish Categories</span>
-              </button>
+              </LoadingButton>
             )}
 
             {activeTab === "sizeguide" && (
-              <button
+              <LoadingButton
+                type="button"
                 onClick={handleSaveSizeGuide}
+                loading={isLoading("cms_size_save")}
+                loadingText="Publishing..."
                 className="admin-pill-btn"
               >
                 <Save style={{ width: "14px", height: "14px" }} />
                 <span>Publish Size Guide</span>
-              </button>
+              </LoadingButton>
             )}
 
             {activeTab === "products" && (
               <button
-                onClick={() => setIsAddProductOpen(true)}
+                type="button"
+                onClick={() => {
+                  setProductFormError("");
+                  createProductIdemKeyRef.current = createIdempotencyKey("prod");
+                  setIsAddProductOpen(true);
+                }}
                 className="admin-pill-btn"
               >
                 <Plus style={{ width: "14px", height: "14px" }} />
@@ -981,7 +1436,12 @@ export default function AdminDashboardPage() {
 
             {activeTab === "discounts" && (
               <button
-                onClick={() => setIsAddCouponOpen(true)}
+                type="button"
+                onClick={() => {
+                  setCouponFormError("");
+                  createCouponIdemKeyRef.current = createIdempotencyKey("coupon");
+                  setIsAddCouponOpen(true);
+                }}
                 className="admin-pill-btn"
               >
                 <Plus style={{ width: "14px", height: "14px" }} />
@@ -993,6 +1453,22 @@ export default function AdminDashboardPage() {
 
         {/* CONTENT AREA */}
         <div className="admin-content">
+
+          {backendStatus === "checking" && (
+            <div style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "10px 16px",
+              borderRadius: "8px",
+              backgroundColor: "rgba(17, 113, 108, 0.12)",
+              border: "1px solid rgba(17, 113, 108, 0.3)",
+              fontSize: "12px",
+              color: "var(--adm-accent-text)"
+            }}>
+              <InlineLoader size={14} label="Syncing live products, orders &amp; store configuration..." />
+            </div>
+          )}
 
           {/* MongoDB + Express Backend Sync Banner */}
           {backendStatus === "unauthenticated" && (
@@ -1017,18 +1493,9 @@ export default function AdminDashboardPage() {
               <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                 <button
                   type="button"
-                  onClick={() => handleAdminSignIn(null, true)}
+                  onClick={() => setIsAdminLoginOpen(true)}
                   className="admin-pill-btn"
                   style={{ padding: "6px 14px", fontSize: "10px" }}
-                >
-                  <Sparkles style={{ width: "12px", height: "12px" }} />
-                  <span>1-Click Admin Connect</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsAdminLoginOpen(true)}
-                  className="admin-outline-btn"
-                  style={{ padding: "6px 12px", fontSize: "10px" }}
                 >
                   Admin Login
                 </button>
@@ -1201,7 +1668,7 @@ export default function AdminDashboardPage() {
                             </td>
                             <td className="admin-td" style={{ textAlign: "right" }}>
                               <button
-                                onClick={() => setSelectedOrderDetails(ord)}
+                                onClick={() => openOrderDetailsModal(ord)}
                                 style={{ background: "none", border: "none", color: "var(--adm-text-muted)", cursor: "pointer", padding: "4px" }}
                                 title="View Order"
                               >
@@ -1267,22 +1734,26 @@ export default function AdminDashboardPage() {
                   </div>
 
                   <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                    <button
+                    <LoadingButton
                       type="button"
                       onClick={handleResetHero}
+                      loading={isLoading("cms_hero_reset")}
+                      loadingText="Resetting..."
                       className="admin-outline-btn"
                     >
                       <RotateCcw style={{ width: "13px", height: "13px" }} />
                       <span>Reset Defaults</span>
-                    </button>
-                    <button
+                    </LoadingButton>
+                    <LoadingButton
                       type="button"
                       onClick={handleSaveHero}
+                      loading={isLoading("cms_hero_save")}
+                      loadingText="Publishing..."
                       className="admin-pill-btn"
                     >
                       <Save style={{ width: "14px", height: "14px" }} />
                       <span>Publish Changes</span>
-                    </button>
+                    </LoadingButton>
                   </div>
                 </div>
               </div>
@@ -1654,22 +2125,26 @@ export default function AdminDashboardPage() {
                       <Plus style={{ width: "13px", height: "13px" }} />
                       <span>Add Menu Link</span>
                     </button>
-                    <button
+                    <LoadingButton
                       type="button"
                       onClick={handleResetNav}
+                      loading={isLoading("cms_nav_reset")}
+                      loadingText="Resetting..."
                       className="admin-outline-btn"
                     >
                       <RotateCcw style={{ width: "13px", height: "13px" }} />
                       <span>Reset Defaults</span>
-                    </button>
-                    <button
+                    </LoadingButton>
+                    <LoadingButton
                       type="button"
                       onClick={handleSaveNav}
+                      loading={isLoading("cms_nav_save")}
+                      loadingText="Publishing..."
                       className="admin-pill-btn"
                     >
                       <Save style={{ width: "14px", height: "14px" }} />
                       <span>Publish Changes</span>
-                    </button>
+                    </LoadingButton>
                   </div>
                 </div>
               </div>
@@ -1868,7 +2343,11 @@ export default function AdminDashboardPage() {
                   Showing <strong style={{ color: "var(--adm-text)" }}>{filteredProducts.length}</strong> products in catalog
                 </span>
                 <button
-                  onClick={() => setIsAddProductOpen(true)}
+                  onClick={() => {
+                    setProductFormError("");
+                    createProductIdemKeyRef.current = createIdempotencyKey("prod");
+                    setIsAddProductOpen(true);
+                  }}
                   className="admin-pill-btn"
                 >
                   <Plus style={{ width: "14px", height: "14px" }} />
@@ -1877,6 +2356,9 @@ export default function AdminDashboardPage() {
               </div>
 
               <div className="admin-card">
+                {backendStatus === "checking" && products.length === 0 ? (
+                  <SkeletonLoader variant="table" rows={6} />
+                ) : (
                 <div className="admin-table-container">
                   <table className="admin-table">
                     <thead>
@@ -1896,7 +2378,7 @@ export default function AdminDashboardPage() {
                           <td className="admin-td">
                             <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
                               <div style={{ width: "44px", height: "44px", borderRadius: "6px", overflow: "hidden", backgroundColor: "#000", flexShrink: 0, border: "1px solid var(--adm-border)" }}>
-                                <img src={p.primaryImage} alt={p.name} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                                <img src={optimizeMediaUrl(p.primaryImage, { width: 120 })} alt={p.name} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
                               </div>
                               <div style={{ minWidth: 0 }}>
                                 <Link
@@ -1930,13 +2412,40 @@ export default function AdminDashboardPage() {
                               {p.isBestseller && <span className="status-bestseller">BESTSELLER</span>}
                             </div>
                           </td>
-                          <td className="admin-td" style={{ textAlign: "right" }}>
+                          <td className="admin-td" style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                             <button
+                              type="button"
+                              disabled={isLoading(`product_delete:${p.id}`)}
+                              onClick={() => handleOpenEditProduct(p)}
+                              style={{ background: "none", border: "none", color: "var(--adm-accent-text)", cursor: "pointer", padding: "4px", marginRight: "6px" }}
+                              title="Edit product & media"
+                            >
+                              <Edit style={{ width: "16px", height: "16px" }} />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isLoading(`product_delete:${p.id}`)}
                               onClick={() => handleDeleteProduct(p.id)}
-                              style={{ background: "none", border: "none", color: "var(--adm-danger-text)", cursor: "pointer", padding: "4px" }}
+                              aria-busy={isLoading(`product_delete:${p.id}`)}
+                              style={{
+                                background: isLoading(`product_delete:${p.id}`) ? "rgba(244,63,94,0.12)" : "none",
+                                border: isLoading(`product_delete:${p.id}`) ? "1px solid rgba(244,63,94,0.35)" : "none",
+                                borderRadius: "9999px",
+                                color: "var(--adm-danger-text)",
+                                cursor: isLoading(`product_delete:${p.id}`) ? "wait" : "pointer",
+                                padding: isLoading(`product_delete:${p.id}`) ? "3px 10px" : "4px",
+                                fontSize: "10px",
+                                fontWeight: "700",
+                                display: "inline-flex",
+                                alignItems: "center"
+                              }}
                               title="Delete product"
                             >
-                              <Trash2 style={{ width: "16px", height: "16px" }} />
+                              {isLoading(`product_delete:${p.id}`) ? (
+                                <InlineLoader size={12} label="Deleting..." />
+                              ) : (
+                                <Trash2 style={{ width: "16px", height: "16px" }} />
+                              )}
                             </button>
                           </td>
                         </tr>
@@ -1944,6 +2453,7 @@ export default function AdminDashboardPage() {
                     </tbody>
                   </table>
                 </div>
+                )}
               </div>
             </div>
           )}
@@ -1974,6 +2484,7 @@ export default function AdminDashboardPage() {
                         <th className="admin-th">Items</th>
                         <th className="admin-th">Payment</th>
                         <th className="admin-th">Total</th>
+                        <th className="admin-th">Shipment</th>
                         <th className="admin-th">Fulfillment</th>
                         <th className="admin-th" style={{ textAlign: "right" }}>Details</th>
                       </tr>
@@ -2005,30 +2516,49 @@ export default function AdminDashboardPage() {
                             {formatPrice(ord.total)}
                           </td>
                           <td className="admin-td">
-                            <select
-                              value={ord.status}
-                              onChange={(e) => handleUpdateOrderStatus(ord.id, e.target.value)}
-                              className="admin-status-select"
-                              style={{
-                                color:
-                                  ord.status === "Delivered"
-                                    ? "var(--adm-success-text)"
-                                    : ord.status === "Shipped"
-                                      ? "var(--adm-info-text)"
-                                      : ord.status === "Cancelled"
-                                        ? "var(--adm-danger-text)"
-                                        : "var(--adm-warning-text)"
-                              }}
-                            >
-                              <option value="Processing">Processing</option>
-                              <option value="Shipped">Shipped</option>
-                              <option value="Delivered">Delivered</option>
-                              <option value="Cancelled">Cancelled</option>
-                            </select>
+                            <span className={getShipmentStatusClass(ord.shipmentStatus || "Not Created")}>
+                              {ord.shipmentStatus || "Not Created"}
+                            </span>
+                            {(ord.shiprocket?.awb || ord.awb) && (
+                              <div style={{ fontSize: "10px", fontFamily: "monospace", color: "var(--adm-text-dim)", marginTop: "3px" }}>
+                                {ord.shiprocket?.awb || ord.awb}
+                              </div>
+                            )}
+                          </td>
+                          <td className="admin-td">
+                            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                              <select
+                                value={ord.status}
+                                disabled={isLoading(`order_status:${ord.id}`)}
+                                onChange={(e) => handleUpdateOrderStatus(ord.id, e.target.value)}
+                                className="admin-status-select"
+                                style={{
+                                  opacity: isLoading(`order_status:${ord.id}`) ? 0.6 : 1,
+                                  color:
+                                    ord.status === "Delivered"
+                                      ? "var(--adm-success-text)"
+                                      : ord.status === "Shipped"
+                                        ? "var(--adm-info-text)"
+                                        : ord.status === "Cancelled"
+                                          ? "var(--adm-danger-text)"
+                                          : "var(--adm-warning-text)"
+                                }}
+                              >
+                                <option value="Processing">Processing</option>
+                                <option value="Shipped">Shipped</option>
+                                <option value="Delivered">Delivered</option>
+                                <option value="Cancelled">Cancelled</option>
+                              </select>
+                              {isLoading(`order_status:${ord.id}`) && (
+                                <span style={{ fontSize: "10px", fontWeight: "700", color: "var(--adm-accent-text)" }}>
+                                  <InlineLoader size={12} label="Updating..." />
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="admin-td" style={{ textAlign: "right" }}>
                             <button
-                              onClick={() => setSelectedOrderDetails(ord)}
+                              onClick={() => openOrderDetailsModal(ord)}
                               style={{ background: "none", border: "none", color: "var(--adm-text-muted)", cursor: "pointer", padding: "4px" }}
                               title="Full Order Details"
                             >
@@ -2063,22 +2593,26 @@ export default function AdminDashboardPage() {
                   </div>
 
                   <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                    <button
+                    <LoadingButton
                       type="button"
                       onClick={handleResetBanner}
+                      loading={isLoading("cms_banner_reset")}
+                      loadingText="Resetting..."
                       className="admin-outline-btn"
                     >
                       <RotateCcw style={{ width: "13px", height: "13px" }} />
                       <span>Reset to Winter &apos;26</span>
-                    </button>
-                    <button
+                    </LoadingButton>
+                    <LoadingButton
                       type="button"
                       onClick={handleSaveBanner}
+                      loading={isLoading("cms_banner_save")}
+                      loadingText="Publishing..."
                       className="admin-pill-btn"
                     >
                       <Save style={{ width: "14px", height: "14px" }} />
                       <span>Publish Changes</span>
-                    </button>
+                    </LoadingButton>
                   </div>
                 </div>
               </div>
@@ -2467,22 +3001,26 @@ export default function AdminDashboardPage() {
                       <Plus style={{ width: "13px", height: "13px" }} />
                       <span>Add Tile</span>
                     </button>
-                    <button
+                    <LoadingButton
                       type="button"
                       onClick={handleResetCategories}
+                      loading={isLoading("cms_cat_reset")}
+                      loadingText="Resetting..."
                       className="admin-outline-btn"
                     >
                       <RotateCcw style={{ width: "13px", height: "13px" }} />
                       <span>Reset Defaults</span>
-                    </button>
-                    <button
+                    </LoadingButton>
+                    <LoadingButton
                       type="button"
                       onClick={handleSaveCategories}
+                      loading={isLoading("cms_cat_save")}
+                      loadingText="Publishing..."
                       className="admin-pill-btn"
                     >
                       <Save style={{ width: "14px", height: "14px" }} />
                       <span>Publish Changes</span>
-                    </button>
+                    </LoadingButton>
                   </div>
                 </div>
               </div>
@@ -2830,22 +3368,26 @@ export default function AdminDashboardPage() {
                       <Plus style={{ width: "13px", height: "13px" }} />
                       <span>Add Size</span>
                     </button>
-                    <button
+                    <LoadingButton
                       type="button"
                       onClick={handleResetSizeGuide}
+                      loading={isLoading("cms_size_reset")}
+                      loadingText="Resetting..."
                       className="admin-outline-btn"
                     >
                       <RotateCcw style={{ width: "13px", height: "13px" }} />
                       <span>Reset Defaults</span>
-                    </button>
-                    <button
+                    </LoadingButton>
+                    <LoadingButton
                       type="button"
                       onClick={handleSaveSizeGuide}
+                      loading={isLoading("cms_size_save")}
+                      loadingText="Publishing..."
                       className="admin-pill-btn"
                     >
                       <Save style={{ width: "14px", height: "14px" }} />
                       <span>Publish Changes</span>
-                    </button>
+                    </LoadingButton>
                   </div>
                 </div>
               </div>
@@ -3151,11 +3693,29 @@ export default function AdminDashboardPage() {
                           </td>
                           <td className="admin-td" style={{ textAlign: "right" }}>
                             <button
+                              type="button"
+                              disabled={isLoading(`coupon_delete:${c.code}`)}
                               onClick={() => handleDeleteCoupon(c.code)}
-                              style={{ background: "none", border: "none", color: "var(--adm-danger-text)", cursor: "pointer", padding: "4px" }}
+                              aria-busy={isLoading(`coupon_delete:${c.code}`)}
+                              style={{
+                                background: isLoading(`coupon_delete:${c.code}`) ? "rgba(244,63,94,0.12)" : "none",
+                                border: isLoading(`coupon_delete:${c.code}`) ? "1px solid rgba(244,63,94,0.35)" : "none",
+                                borderRadius: "9999px",
+                                color: "var(--adm-danger-text)",
+                                cursor: isLoading(`coupon_delete:${c.code}`) ? "wait" : "pointer",
+                                padding: isLoading(`coupon_delete:${c.code}`) ? "3px 10px" : "4px",
+                                fontSize: "10px",
+                                fontWeight: "700",
+                                display: "inline-flex",
+                                alignItems: "center"
+                              }}
                               title="Delete coupon"
                             >
-                              <Trash2 style={{ width: "16px", height: "16px" }} />
+                              {isLoading(`coupon_delete:${c.code}`) ? (
+                                <InlineLoader size={12} label="Deleting..." />
+                              ) : (
+                                <Trash2 style={{ width: "16px", height: "16px" }} />
+                              )}
                             </button>
                           </td>
                         </tr>
@@ -3169,37 +3729,178 @@ export default function AdminDashboardPage() {
 
           {/* ==================== TAB 5: MEDIA & CLOUDINARY ==================== */}
           {activeTab === "media" && (
-            <div className="admin-card" style={{ padding: "24px" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--adm-border)", paddingBottom: "16px", marginBottom: "16px" }}>
-                <div>
-                  <h3 className="admin-card-title">Cloudinary CDN Video Streaming</h3>
-                  <p className="admin-card-subtitle">Cloud Name: <strong style={{ color: "var(--adm-text)" }}>dclmrpuiq</strong> &bull; Free Global CDN streaming</p>
-                </div>
-                <span className="status-badge status-delivered">Online &amp; Active</span>
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: "12px" }}>
-                {[
-                  { name: "hero_reel.mp4", role: "Hero Background Reel", cdn: "https://res.cloudinary.com/dclmrpuiq/video/upload/v1795388693/vmind/videos/hero_reel.mp4" },
-                  { name: "campaign_winter_1.mp4", role: "Winter Outerwear Spotlight", cdn: "https://res.cloudinary.com/dclmrpuiq/video/upload/v1795388702/vmind/videos/campaign_winter_1.mp4" },
-                  { name: "campaign_winter_2.mp4", role: "Waffle Texture Details", cdn: "https://res.cloudinary.com/dclmrpuiq/video/upload/v1795388712/vmind/videos/campaign_winter_2.mp4" },
-                  { name: "promo_reel_1.mp4", role: "Streetwear Motion Reel", cdn: "https://res.cloudinary.com/dclmrpuiq/video/upload/v1795388752/vmind/videos/promo_reel_1.mp4" }
-                ].map((vid) => (
-                  <div key={vid.name} className="admin-media-tile">
-                    <div>
-                      <div style={{ fontSize: "12px", fontWeight: "700", color: "var(--adm-text)" }}>{vid.role}</div>
-                      <div style={{ fontSize: "10px", color: "var(--adm-text-dim)", fontFamily: "monospace" }}>{vid.name}</div>
-                    </div>
-                    <a
-                      href={vid.cdn}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ padding: "6px", backgroundColor: "var(--adm-surface-elevated)", color: "var(--adm-accent-text)", borderRadius: "6px", display: "flex" }}
-                    >
-                      <ExternalLink style={{ width: "16px", height: "16px" }} />
-                    </a>
+            <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
+              <div className="admin-card" style={{ padding: "24px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px", borderBottom: "1px solid var(--adm-border)", paddingBottom: "16px", marginBottom: "16px" }}>
+                  <div>
+                    <h3 className="admin-card-title">Cloudinary Media &amp; Upload Configuration</h3>
+                    <p className="admin-card-subtitle">
+                      {mediaStatus ? (
+                        mediaStatus.configured ? (
+                          <>
+                            Active Upload Cloud:{" "}
+                            <strong style={{ color: "var(--adm-text)" }}>{mediaStatus.cloudName}</strong>{" "}
+                            &bull; Signed server-authorized uploads enabled
+                          </>
+                        ) : (
+                          <>
+                            Server upload credentials missing &bull; Legacy video manifest cloud:{" "}
+                            <strong style={{ color: "var(--adm-text)" }}>{mediaStatus.legacyManifestCloudName}</strong>
+                          </>
+                        )
+                      ) : (
+                        "Authenticate as Store Admin to inspect live Cloudinary upload status."
+                      )}
+                    </p>
                   </div>
-                ))}
+
+                  {mediaStatus ? (
+                    mediaStatus.configured ? (
+                      <span className="status-badge status-delivered">Uploads Configured</span>
+                    ) : (
+                      <span className="status-badge status-processing">Credentials Required</span>
+                    )
+                  ) : (
+                    <span className="status-badge status-cancelled">Admin Auth Needed</span>
+                  )}
+                </div>
+
+                {mediaStatus && !mediaStatus.configured && (
+                  <div className="admin-media-status error" style={{ marginBottom: "16px" }}>
+                    <AlertTriangle style={{ width: "15px", height: "15px", flexShrink: 0 }} />
+                    <span>
+                      Direct image and video uploads require <code>CLOUDINARY_CLOUD_NAME</code>,{" "}
+                      <code>CLOUDINARY_API_KEY</code>, and <code>CLOUDINARY_API_SECRET</code> in backend environment variables.
+                      Existing local product images and video manifest links continue working normally.
+                    </span>
+                  </div>
+                )}
+
+                {mediaStatus && (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "12px", marginBottom: "20px" }}>
+                    <div className="admin-media-tile">
+                      <div>
+                        <div style={{ fontSize: "10px", textTransform: "uppercase", color: "var(--adm-text-dim)" }}>Allowed Image Formats</div>
+                        <div style={{ fontSize: "12px", fontWeight: "700", color: "var(--adm-text)", marginTop: "2px" }}>
+                          {(mediaStatus.allowedImageFormats || []).join(", ").toUpperCase()} (&le; {Math.round((mediaStatus.maxImageSizeBytes || 0) / (1024 * 1024))} MB)
+                        </div>
+                      </div>
+                    </div>
+                    <div className="admin-media-tile">
+                      <div>
+                        <div style={{ fontSize: "10px", textTransform: "uppercase", color: "var(--adm-text-dim)" }}>Allowed Video Formats</div>
+                        <div style={{ fontSize: "12px", fontWeight: "700", color: "var(--adm-text)", marginTop: "2px" }}>
+                          {(mediaStatus.allowedVideoFormats || []).join(", ").toUpperCase()} (&le; {Math.round((mediaStatus.maxVideoSizeBytes || 0) / (1024 * 1024))} MB)
+                        </div>
+                      </div>
+                    </div>
+                    <div className="admin-media-tile">
+                      <div>
+                        <div style={{ fontSize: "10px", textTransform: "uppercase", color: "var(--adm-text-dim)" }}>Allowed Upload Folders</div>
+                        <div style={{ fontSize: "11px", fontWeight: "700", fontFamily: "monospace", color: "var(--adm-text)", marginTop: "2px" }}>
+                          {(mediaStatus.allowedFolders || []).join(", ")}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Signed Video Upload Card */}
+                {backendStatus === "connected" && (
+                  <div style={{ border: "1px solid var(--adm-border)", borderRadius: "10px", padding: "16px", marginBottom: "20px", backgroundColor: "var(--adm-surface-elevated)" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px" }}>
+                      <div>
+                        <div style={{ fontSize: "12px", fontWeight: "700", color: "var(--adm-text)" }}>
+                          Signed Campaign Video Upload (vmind/videos)
+                        </div>
+                        <div style={{ fontSize: "11px", color: "var(--adm-text-dim)" }}>
+                          Upload MP4, WebM, or MOV assets securely using short-lived backend upload signatures.
+                        </div>
+                      </div>
+                      <label className="admin-pill-btn" style={{ cursor: videoUploadState.uploading || isLoading("video_upload") ? "wait" : "pointer", opacity: videoUploadState.uploading || isLoading("video_upload") ? 0.85 : 1 }}>
+                        {videoUploadState.uploading || isLoading("video_upload") ? (
+                          <InlineLoader size={14} label={`Uploading (${videoUploadState.progress}%)...`} />
+                        ) : (
+                          <>
+                            <Video style={{ width: "14px", height: "14px" }} />
+                            <span>Upload Campaign Video</span>
+                          </>
+                        )}
+                        <input
+                          type="file"
+                          accept="video/mp4,video/webm,video/quicktime"
+                          disabled={videoUploadState.uploading || isLoading("video_upload")}
+                          style={{ display: "none" }}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) handleVideoFileUpload(f);
+                            e.target.value = "";
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    {(videoUploadState.uploading || videoUploadState.error) && (
+                      <div style={{ marginTop: "12px" }}>
+                        <UploadProgress
+                          progress={videoUploadState.uploading ? Math.max(videoUploadState.progress, 5) : 0}
+                          label="Uploading campaign video to Cloudinary..."
+                          error={videoUploadState.error}
+                        />
+                      </div>
+                    )}
+                    {videoUploadState.result && (
+                      <div className="admin-media-status success" style={{ marginTop: "12px", justifyContent: "space-between" }}>
+                        <span>
+                          Uploaded: <code>{videoUploadState.result.publicId}</code>
+                        </span>
+                        <a
+                          href={videoUploadState.result.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ color: "var(--adm-accent-text)", fontWeight: "700", textDecoration: "underline" }}
+                        >
+                          Open Secure URL
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div style={{ fontSize: "11px", fontWeight: "700", textTransform: "uppercase", color: "var(--adm-text-dim)", marginBottom: "10px" }}>
+                  Existing Video Manifest Assets ({Object.keys(mediaStatus?.videoManifest || {}).length || 4} Active)
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: "12px" }}>
+                  {(mediaStatus?.videoManifest && Object.keys(mediaStatus.videoManifest).length > 0
+                    ? Object.entries(mediaStatus.videoManifest).map(([name, cdn]) => ({
+                        name,
+                        role: name.replace(/_/g, " ").replace(".mp4", "").toUpperCase(),
+                        cdn
+                      }))
+                    : [
+                        { name: "hero_reel.mp4", role: "Hero Background Reel", cdn: getVideoUrl("/videos/hero_reel.mp4") },
+                        { name: "campaign_winter_1.mp4", role: "Winter Outerwear Spotlight", cdn: getVideoUrl("/videos/campaign_winter_1.mp4") },
+                        { name: "campaign_winter_2.mp4", role: "Waffle Texture Details", cdn: getVideoUrl("/videos/campaign_winter_2.mp4") },
+                        { name: "promo_reel_1.mp4", role: "Streetwear Motion Reel", cdn: getVideoUrl("/videos/promo_reel_1.mp4") }
+                      ]
+                  ).map((vid) => (
+                    <div key={vid.name} className="admin-media-tile">
+                      <div>
+                        <div style={{ fontSize: "12px", fontWeight: "700", color: "var(--adm-text)" }}>{vid.role}</div>
+                        <div style={{ fontSize: "10px", color: "var(--adm-text-dim)", fontFamily: "monospace" }}>{vid.name}</div>
+                      </div>
+                      <a
+                        href={vid.cdn}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ padding: "6px", backgroundColor: "var(--adm-surface-elevated)", color: "var(--adm-accent-text)", borderRadius: "6px", display: "flex" }}
+                      >
+                        <ExternalLink style={{ width: "16px", height: "16px" }} />
+                      </a>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
           )}
@@ -3208,20 +3909,138 @@ export default function AdminDashboardPage() {
           {activeTab === "settings" && (
             <div style={{ display: "flex", flexDirection: "column", gap: "20px", maxWidth: "820px" }}>
               <div className="admin-card" style={{ padding: "24px" }}>
-                <h3 className="admin-card-title" style={{ borderBottom: "1px solid var(--adm-border)", paddingBottom: "12px", marginBottom: "16px" }}>
-                  Jaipur Headquarters &amp; Fulfillment
-                </h3>
-
-                <div style={{ display: "flex", flexDirection: "column", gap: "14px", fontSize: "12px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px", borderBottom: "1px solid var(--adm-border)", paddingBottom: "12px", marginBottom: "16px" }}>
                   <div>
-                    <span className="admin-form-label">Brand Name</span>
-                    <input type="text" disabled value="V-MIND FASHION" className="admin-form-input" style={{ width: "100%", marginTop: "4px" }} />
+                    <h3 className="admin-card-title">
+                      Jaipur Headquarters &amp; Shiprocket Fulfillment
+                    </h3>
+                    <p className="admin-card-subtitle">
+                      Configure warehouse pickup PIN code and fallback parcel weight/dimensions when per-SKU metrics are omitted.
+                    </p>
                   </div>
-                  <div>
-                    <span className="admin-form-label">Dispatch Hub</span>
-                    <input type="text" disabled value="Jaipur, Rajasthan, India" className="admin-form-input" style={{ width: "100%", marginTop: "4px" }} />
-                  </div>
+                  {shippingStatus ? (
+                    shippingStatus.active ? (
+                      <span className="status-badge status-delivered">Shiprocket Active</span>
+                    ) : shippingStatus.enabled ? (
+                      <span className="status-badge status-processing">Credentials Missing</span>
+                    ) : (
+                      <span className="status-badge status-cancelled">Shiprocket Disabled</span>
+                    )
+                  ) : (
+                    <span className="status-badge status-cancelled">Admin Auth Needed</span>
+                  )}
                 </div>
+
+                <form onSubmit={handleSaveStoreSettings} style={{ display: "flex", flexDirection: "column", gap: "14px", fontSize: "12px" }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+                    <div>
+                      <span className="admin-form-label">Brand Name</span>
+                      <input type="text" disabled value={storeSettings.brandName || "V-MIND FASHION"} className="admin-form-input" style={{ width: "100%", marginTop: "4px" }} />
+                    </div>
+                    <div>
+                      <span className="admin-form-label">Dispatch Hub</span>
+                      <input type="text" disabled value={storeSettings.warehouseAddress || "Jaipur, Rajasthan, India"} className="admin-form-input" style={{ width: "100%", marginTop: "4px" }} />
+                    </div>
+                  </div>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+                    <div>
+                      <span className="admin-form-label">Shiprocket Pickup Location Nickname</span>
+                      <input
+                        type="text"
+                        placeholder="e.g. Primary"
+                        value={storeSettings.pickupLocation || ""}
+                        onChange={(e) => setStoreSettings({ ...storeSettings, pickupLocation: e.target.value })}
+                        className="admin-form-input"
+                        style={{ width: "100%", marginTop: "4px" }}
+                      />
+                    </div>
+                    <div>
+                      <span className="admin-form-label">Warehouse Pickup PIN Code</span>
+                      <input
+                        type="text"
+                        maxLength={6}
+                        placeholder="e.g. 302012"
+                        value={storeSettings.pickupPincode || ""}
+                        onChange={(e) => setStoreSettings({ ...storeSettings, pickupPincode: e.target.value.replace(/\D/g, "") })}
+                        className="admin-form-input"
+                        style={{ width: "100%", marginTop: "4px", fontFamily: "monospace" }}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "10px" }}>
+                    <div>
+                      <span className="admin-form-label">Default Weight (kg)</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="0.45"
+                        value={storeSettings.defaultParcelWeightKg}
+                        onChange={(e) => setStoreSettings({ ...storeSettings, defaultParcelWeightKg: e.target.value })}
+                        className="admin-form-input"
+                        style={{ width: "100%", marginTop: "4px" }}
+                      />
+                    </div>
+                    <div>
+                      <span className="admin-form-label">Length (cm)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        placeholder="30"
+                        value={storeSettings.defaultLengthCm}
+                        onChange={(e) => setStoreSettings({ ...storeSettings, defaultLengthCm: e.target.value })}
+                        className="admin-form-input"
+                        style={{ width: "100%", marginTop: "4px" }}
+                      />
+                    </div>
+                    <div>
+                      <span className="admin-form-label">Breadth (cm)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        placeholder="24"
+                        value={storeSettings.defaultBreadthCm}
+                        onChange={(e) => setStoreSettings({ ...storeSettings, defaultBreadthCm: e.target.value })}
+                        className="admin-form-input"
+                        style={{ width: "100%", marginTop: "4px" }}
+                      />
+                    </div>
+                    <div>
+                      <span className="admin-form-label">Height (cm)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        placeholder="4"
+                        value={storeSettings.defaultHeightCm}
+                        onChange={(e) => setStoreSettings({ ...storeSettings, defaultHeightCm: e.target.value })}
+                        className="admin-form-input"
+                        style={{ width: "100%", marginTop: "4px" }}
+                      />
+                    </div>
+                  </div>
+
+                  {settingsSavedMsg && (
+                    <div className="admin-media-status success">{settingsSavedMsg}</div>
+                  )}
+
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <LoadingButton
+                      type="submit"
+                      loading={settingsSaving || isLoading("settings_save")}
+                      loadingText="Saving..."
+                      disabled={backendStatus !== "connected"}
+                      className="admin-pill-btn"
+                    >
+                      <Save style={{ width: "14px", height: "14px" }} />
+                      <span>Save Fulfillment Settings</span>
+                    </LoadingButton>
+                  </div>
+                </form>
               </div>
 
               {/* Customer Inquiries from /contact */}
@@ -3265,10 +4084,19 @@ export default function AdminDashboardPage() {
       {/* ==================== ADD PRODUCT MODAL ==================== */}
       {isAddProductOpen && (
         <div className="admin-modal-overlay">
-          <div className="admin-modal-box">
-              <div className="admin-modal-header">
-                <h3 className="admin-modal-title">Add New Streetwear SKU</h3>
-                <button onClick={() => setIsAddProductOpen(false)} style={{ background: "none", border: "none", color: "var(--adm-text-muted)", cursor: "pointer" }}>
+          <div className="admin-modal-box admin-modal-box--wide">
+            <div className="admin-modal-header">
+              <h3 className="admin-modal-title">Add New Streetwear SKU</h3>
+              <button
+                type="button"
+                disabled={isLoading("product_create")}
+                onClick={() => {
+                  createProductIdemKeyRef.current = "";
+                  setProductFormError("");
+                  setIsAddProductOpen(false);
+                }}
+                style={{ background: "none", border: "none", color: "var(--adm-text-muted)", cursor: isLoading("product_create") ? "not-allowed" : "pointer", opacity: isLoading("product_create") ? 0.45 : 1 }}
+              >
                 <X style={{ width: "18px", height: "18px" }} />
               </button>
             </div>
@@ -3325,14 +4153,89 @@ export default function AdminDashboardPage() {
                 </div>
 
                 <div className="admin-form-group">
-                  <label className="admin-form-label">Primary Image Path</label>
+                  <label className="admin-form-label">Primary Image Path (Fallback / Local)</label>
                   <input
                     type="text"
                     value={newProduct.primaryImage}
-                    onChange={(e) => setNewProduct({ ...newProduct, primaryImage: e.target.value })}
+                    onChange={(e) =>
+                      setNewProduct({
+                        ...newProduct,
+                        primaryImage: e.target.value,
+                        primaryImagePublicId: ""
+                      })
+                    }
                     className="admin-form-input"
                   />
                 </div>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "10px" }}>
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Weight (kg)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder="e.g. 0.45"
+                    value={newProduct.shippingWeightKg}
+                    onChange={(e) => setNewProduct({ ...newProduct, shippingWeightKg: e.target.value })}
+                    className="admin-form-input"
+                  />
+                </div>
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Length (cm)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    placeholder="e.g. 30"
+                    value={newProduct.packageLengthCm}
+                    onChange={(e) => setNewProduct({ ...newProduct, packageLengthCm: e.target.value })}
+                    className="admin-form-input"
+                  />
+                </div>
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Breadth (cm)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    placeholder="e.g. 24"
+                    value={newProduct.packageBreadthCm}
+                    onChange={(e) => setNewProduct({ ...newProduct, packageBreadthCm: e.target.value })}
+                    className="admin-form-input"
+                  />
+                </div>
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Height (cm)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    placeholder="e.g. 4"
+                    value={newProduct.packageHeightCm}
+                    onChange={(e) => setNewProduct({ ...newProduct, packageHeightCm: e.target.value })}
+                    className="admin-form-input"
+                  />
+                </div>
+              </div>
+
+              <div className="admin-form-group">
+                <label className="admin-form-label">Product Images &amp; Gallery (Cloudinary Uploader)</label>
+                <AdminMediaUploader
+                  primaryImage={newProduct.primaryImage}
+                  primaryImagePublicId={newProduct.primaryImagePublicId}
+                  hoverImage={newProduct.hoverImage}
+                  hoverImagePublicId={newProduct.hoverImagePublicId}
+                  galleryMedia={newProduct.galleryMedia}
+                  disabled={backendStatus !== "connected"}
+                  onChange={(mediaPayload) =>
+                    setNewProduct((prev) => ({
+                      ...prev,
+                      ...mediaPayload
+                    }))
+                  }
+                />
               </div>
 
               <div style={{ display: "flex", gap: "16px", paddingTop: "8px" }}>
@@ -3354,22 +4257,233 @@ export default function AdminDashboardPage() {
                 </label>
               </div>
 
+              {productFormError && (
+                <div className="admin-media-status error">{productFormError}</div>
+              )}
+
               <div className="admin-modal-footer">
                 <button
                   type="button"
-                  onClick={() => setIsAddProductOpen(false)}
+                  disabled={isLoading("product_create")}
+                  onClick={() => {
+                    createProductIdemKeyRef.current = "";
+                    setProductFormError("");
+                    setIsAddProductOpen(false);
+                  }}
                   className="admin-outline-btn"
                   style={{ flex: 1, justifyContent: "center" }}
                 >
                   Cancel
                 </button>
-                <button
+                <LoadingButton
                   type="submit"
+                  loading={isLoading("product_create")}
+                  loadingText="Adding Product..."
                   className="admin-pill-btn"
                   style={{ flex: 1, justifyContent: "center" }}
                 >
                   Save Product
+                </LoadingButton>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== EDIT PRODUCT MODAL ==================== */}
+      {editingProduct && (
+        <div className="admin-modal-overlay">
+          <div className="admin-modal-box admin-modal-box--wide">
+            <div className="admin-modal-header">
+              <h3 className="admin-modal-title">Edit Product &amp; Media ({editingProduct.id})</h3>
+              <button
+                type="button"
+                disabled={isLoading(`product_update:${editingProduct.id}`)}
+                onClick={() => setEditingProduct(null)}
+                style={{ background: "none", border: "none", color: "var(--adm-text-muted)", cursor: isLoading(`product_update:${editingProduct.id}`) ? "not-allowed" : "pointer", opacity: isLoading(`product_update:${editingProduct.id}`) ? 0.45 : 1 }}
+              >
+                <X style={{ width: "18px", height: "18px" }} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditedProduct} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+              <div className="admin-form-group">
+                <label className="admin-form-label">Product Name</label>
+                <input
+                  type="text"
+                  required
+                  value={editingProduct.name || ""}
+                  onChange={(e) => setEditingProduct({ ...editingProduct, name: e.target.value })}
+                  className="admin-form-input"
+                />
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Category</label>
+                  <select
+                    value={editingProduct.category || "t-shirts"}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, category: e.target.value })}
+                    className="admin-form-input"
+                  >
+                    <option value="t-shirts">T-Shirts</option>
+                    <option value="waffle-collection">Waffle Collection</option>
+                    <option value="hoodies-jackets">Hoodies &amp; Jackets</option>
+                    <option value="bottoms">Bottoms &amp; Sweatpants</option>
+                  </select>
+                </div>
+
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Price (₹)</label>
+                  <input
+                    type="number"
+                    required
+                    value={editingProduct.price || 0}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, price: parseFloat(e.target.value) || 0 })}
+                    className="admin-form-input"
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Compare-at Price (₹)</label>
+                  <input
+                    type="number"
+                    value={editingProduct.originalPrice || 0}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, originalPrice: parseFloat(e.target.value) || 0 })}
+                    className="admin-form-input"
+                  />
+                </div>
+
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Primary Image Path (Fallback / Local)</label>
+                  <input
+                    type="text"
+                    value={editingProduct.primaryImage || ""}
+                    onChange={(e) =>
+                      setEditingProduct({
+                        ...editingProduct,
+                        primaryImage: e.target.value,
+                        primaryImagePublicId: ""
+                      })
+                    }
+                    className="admin-form-input"
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "10px" }}>
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Weight (kg)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder="e.g. 0.45"
+                    value={editingProduct.shippingWeightKg ?? ""}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, shippingWeightKg: e.target.value })}
+                    className="admin-form-input"
+                  />
+                </div>
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Length (cm)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    placeholder="e.g. 30"
+                    value={editingProduct.packageLengthCm ?? ""}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, packageLengthCm: e.target.value })}
+                    className="admin-form-input"
+                  />
+                </div>
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Breadth (cm)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    placeholder="e.g. 24"
+                    value={editingProduct.packageBreadthCm ?? ""}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, packageBreadthCm: e.target.value })}
+                    className="admin-form-input"
+                  />
+                </div>
+                <div className="admin-form-group">
+                  <label className="admin-form-label">Height (cm)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    placeholder="e.g. 4"
+                    value={editingProduct.packageHeightCm ?? ""}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, packageHeightCm: e.target.value })}
+                    className="admin-form-input"
+                  />
+                </div>
+              </div>
+
+              <div className="admin-form-group">
+                <label className="admin-form-label">Product Images &amp; Gallery (Cloudinary Uploader)</label>
+                <AdminMediaUploader
+                  primaryImage={editingProduct.primaryImage}
+                  primaryImagePublicId={editingProduct.primaryImagePublicId}
+                  hoverImage={editingProduct.hoverImage}
+                  hoverImagePublicId={editingProduct.hoverImagePublicId}
+                  galleryMedia={editingProduct.galleryMedia}
+                  disabled={backendStatus !== "connected"}
+                  onChange={(mediaPayload) =>
+                    setEditingProduct((prev) => ({
+                      ...prev,
+                      ...mediaPayload
+                    }))
+                  }
+                />
+              </div>
+
+              <div style={{ display: "flex", gap: "16px", paddingTop: "8px" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px", color: "var(--adm-text-secondary)", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(editingProduct.isNew)}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, isNew: e.target.checked })}
+                  />
+                  <span>Mark as New</span>
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px", color: "var(--adm-text-secondary)", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(editingProduct.isBestseller)}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, isBestseller: e.target.checked })}
+                  />
+                  <span>Mark as Bestseller</span>
+                </label>
+              </div>
+
+              {editFormError && (
+                <div className="admin-media-status error">{editFormError}</div>
+              )}
+
+              <div className="admin-modal-footer">
+                <button
+                  type="button"
+                  disabled={isLoading(`product_update:${editingProduct.id}`)}
+                  onClick={() => setEditingProduct(null)}
+                  className="admin-outline-btn"
+                  style={{ flex: 1, justifyContent: "center" }}
+                >
+                  Cancel
                 </button>
+                <LoadingButton
+                  type="submit"
+                  loading={isLoading(`product_update:${editingProduct.id}`)}
+                  loadingText="Updating..."
+                  className="admin-pill-btn"
+                  style={{ flex: 1, justifyContent: "center" }}
+                >
+                  Update Product
+                </LoadingButton>
               </div>
             </form>
           </div>
@@ -3379,7 +4493,7 @@ export default function AdminDashboardPage() {
       {/* ==================== ORDER DETAILS MODAL ==================== */}
       {selectedOrderDetails && (
         <div className="admin-modal-overlay">
-          <div className="admin-modal-box">
+          <div className="admin-modal-box admin-modal-box--wide">
             <div className="admin-modal-header">
               <div>
                 <div style={{ fontSize: "11px", fontWeight: "700", color: "var(--adm-accent-text)", fontFamily: "monospace" }}>
@@ -3395,10 +4509,18 @@ export default function AdminDashboardPage() {
             </div>
 
             <div style={{ display: "flex", flexDirection: "column", gap: "12px", fontSize: "12px" }}>
-              <div style={{ padding: "12px", backgroundColor: "var(--adm-surface-elevated)", border: "1px solid var(--adm-border)", borderRadius: "8px" }}>
-                <div className="admin-form-label">Shipping Destination</div>
-                <div style={{ color: "var(--adm-text)", marginTop: "2px" }}>{selectedOrderDetails.address}</div>
-                <div style={{ color: "var(--adm-text-dim)", fontSize: "11px" }}>{selectedOrderDetails.email}</div>
+              <div style={{ padding: "12px", backgroundColor: "var(--adm-surface-elevated)", border: "1px solid var(--adm-border)", borderRadius: "8px", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "10px" }}>
+                <div>
+                  <div className="admin-form-label">Shipping Destination</div>
+                  <div style={{ color: "var(--adm-text)", marginTop: "2px" }}>{selectedOrderDetails.address}</div>
+                  <div style={{ color: "var(--adm-text-dim)", fontSize: "11px" }}>{selectedOrderDetails.email}</div>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <div className="admin-form-label">Payment Status</div>
+                  <div style={{ color: "var(--adm-text)", fontWeight: "700", marginTop: "2px" }}>
+                    {selectedOrderDetails.payment} &bull; {selectedOrderDetails.paymentStatus || "Paid"}
+                  </div>
+                </div>
               </div>
 
               <div>
@@ -3414,9 +4536,339 @@ export default function AdminDashboardPage() {
                 ))}
               </div>
 
-              <div style={{ display: "flex", justifyContent: "space-between", paddingTop: "8px", fontWeight: "800" }}>
-                <span>Order Total:</span>
+              <div style={{ display: "flex", justifyContent: "space-between", paddingTop: "4px", fontWeight: "800" }}>
+                <span>Order Total (Customer Paid):</span>
                 <span style={{ color: "var(--adm-success-text)" }}>{formatPrice(selectedOrderDetails.total)}</span>
+              </div>
+
+              {/* Shiprocket Fulfillment Console */}
+              <div className="sr-panel-box">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
+                  <div>
+                    <div className="admin-form-label" style={{ color: "var(--adm-accent-text)" }}>Shiprocket Dispatch &amp; AWB</div>
+                    <div style={{ fontSize: "11px", color: "var(--adm-text-dim)" }}>
+                      {shippingStatus?.active
+                        ? `Pickup Hub: ${shippingStatus.pickupLocation || storeSettings.pickupLocation || "Not set"}`
+                        : "Shiprocket API disabled or credentials pending in backend env"}
+                    </div>
+                  </div>
+                  <span className={getShipmentStatusClass(selectedOrderDetails.shipmentStatus || "Not Created")}>
+                    {selectedOrderDetails.shipmentStatus || "Not Created"}
+                  </span>
+                </div>
+
+                {/* Shipment Telemetry */}
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "8px", fontSize: "11px" }}>
+                  <div>
+                    <span className="admin-form-label">SR Order / Shipment</span>
+                    <div style={{ fontFamily: "monospace", color: "var(--adm-text)" }}>
+                      {selectedOrderDetails.shiprocket?.orderId
+                        ? `${selectedOrderDetails.shiprocket.orderId} / ${selectedOrderDetails.shiprocket.shipmentId}`
+                        : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <span className="admin-form-label">AWB &amp; Courier</span>
+                    <div style={{ fontFamily: "monospace", color: "var(--adm-text)" }}>
+                      {selectedOrderDetails.shiprocket?.awb || selectedOrderDetails.awb || "Not assigned"}
+                      {selectedOrderDetails.shiprocket?.courierName ? ` (${selectedOrderDetails.shiprocket.courierName})` : ""}
+                    </div>
+                  </div>
+                  <div>
+                    <span className="admin-form-label">Courier Cost (Actual)</span>
+                    <div style={{ color: "var(--adm-text)" }}>
+                      {selectedOrderDetails.shiprocket?.actualCourierCharge !== null &&
+                      selectedOrderDetails.shiprocket?.actualCourierCharge !== undefined
+                        ? formatPrice(selectedOrderDetails.shiprocket.actualCourierCharge)
+                        : "—"}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Error & Status Alerts */}
+                {(shipmentActionState.error || selectedOrderDetails.shiprocket?.lastError) && (
+                  <div className="admin-media-status error">
+                    <span>{shipmentActionState.error || selectedOrderDetails.shiprocket?.lastError}</span>
+                  </div>
+                )}
+                {shipmentActionState.ambiguousPendingOperation &&
+                  shipmentActionState.ambiguousOrderId === selectedOrderDetails.id && (
+                    <div
+                      className="admin-media-status error"
+                      style={{ flexDirection: "column", alignItems: "flex-start", gap: "8px" }}
+                    >
+                      <span>
+                        <strong>Ambiguous Provider Timeout:</strong> The previous{" "}
+                        {shipmentActionState.ambiguousPendingOperation === "manifest" ? "manifest" : "shipping label"}{" "}
+                        request timed out and may have already succeeded on Shiprocket. Confirm in your Shiprocket
+                        panel before regenerating to avoid duplicate provider requests.
+                      </span>
+                      <LoadingButton
+                        loading={
+                          activeSrAction ===
+                          `${selectedOrderDetails.id}:${shipmentActionState.ambiguousPendingOperation}`
+                        }
+                        loadingText={
+                          shipmentActionState.ambiguousPendingOperation === "manifest"
+                            ? "Regenerating Manifest..."
+                            : "Regenerating Label..."
+                        }
+                        spinnerSize={12}
+                        disabled={
+                          shipmentActionState.loading ||
+                          Boolean(activeSrAction) ||
+                          isLoading(`sr:${selectedOrderDetails.id}`)
+                        }
+                        onClick={() => {
+                          const op = shipmentActionState.ambiguousPendingOperation;
+                          const opLabel = op === "manifest" ? "manifest" : "shipping label";
+                          if (
+                            window.confirm(
+                              `Confirm you checked Shiprocket and want to force-regenerate the ${opLabel} for Order ${selectedOrderDetails.id}?`
+                            )
+                          ) {
+                            delete srIdemKeysRef.current[`${selectedOrderDetails.id}:${op}`];
+                            handleShiprocketAction(
+                              selectedOrderDetails.id,
+                              op,
+                              { forceRegenerate: true },
+                              op === "manifest" ? "Manifest regenerated" : "Shipping label regenerated"
+                            );
+                          }
+                        }}
+                        className="sr-btn-sm danger"
+                      >
+                        {shipmentActionState.ambiguousPendingOperation === "manifest"
+                          ? "Force Regenerate Manifest"
+                          : "Force Regenerate Label"}
+                      </LoadingButton>
+                    </div>
+                  )}
+                {shipmentActionState.success && (
+                  <div className="admin-media-status success">{shipmentActionState.success}</div>
+                )}
+
+                {/* Weight & Dimensions before Booking */}
+                {!selectedOrderDetails.shiprocket?.orderId && (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "8px" }}>
+                    <div>
+                      <span className="admin-form-label">Weight (kg)</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="Required"
+                        value={shipmentMetricsForm.weightKg}
+                        onChange={(e) => setShipmentMetricsForm({ ...shipmentMetricsForm, weightKg: e.target.value })}
+                        className="admin-form-input"
+                        style={{ width: "100%", marginTop: "3px" }}
+                      />
+                    </div>
+                    <div>
+                      <span className="admin-form-label">Length (cm)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        placeholder="Required"
+                        value={shipmentMetricsForm.lengthCm}
+                        onChange={(e) => setShipmentMetricsForm({ ...shipmentMetricsForm, lengthCm: e.target.value })}
+                        className="admin-form-input"
+                        style={{ width: "100%", marginTop: "3px" }}
+                      />
+                    </div>
+                    <div>
+                      <span className="admin-form-label">Breadth (cm)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        placeholder="Required"
+                        value={shipmentMetricsForm.breadthCm}
+                        onChange={(e) => setShipmentMetricsForm({ ...shipmentMetricsForm, breadthCm: e.target.value })}
+                        className="admin-form-input"
+                        style={{ width: "100%", marginTop: "3px" }}
+                      />
+                    </div>
+                    <div>
+                      <span className="admin-form-label">Height (cm)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        placeholder="Required"
+                        value={shipmentMetricsForm.heightCm}
+                        onChange={(e) => setShipmentMetricsForm({ ...shipmentMetricsForm, heightCm: e.target.value })}
+                        className="admin-form-input"
+                        style={{ width: "100%", marginTop: "3px" }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Controlled Action Buttons */}
+                <div className="sr-action-grid">
+                  {!selectedOrderDetails.shiprocket?.orderId && (
+                    <LoadingButton
+                      type="button"
+                      loading={activeSrAction === `${selectedOrderDetails.id}:create`}
+                      loadingText="Creating Shipment..."
+                      spinnerSize={12}
+                      disabled={
+                        shipmentActionState.loading ||
+                        Boolean(activeSrAction) ||
+                        isLoading(`sr:${selectedOrderDetails.id}`) ||
+                        backendStatus !== "connected" ||
+                        selectedOrderDetails.status === "Cancelled" ||
+                        (selectedOrderDetails.paymentMethod !== "cod" && selectedOrderDetails.paymentStatus !== "Paid")
+                      }
+                      onClick={() =>
+                        handleShiprocketAction(
+                          selectedOrderDetails.id,
+                          "create",
+                          {
+                            weightKg: shipmentMetricsForm.weightKg ? Number(shipmentMetricsForm.weightKg) : undefined,
+                            lengthCm: shipmentMetricsForm.lengthCm ? Number(shipmentMetricsForm.lengthCm) : undefined,
+                            breadthCm: shipmentMetricsForm.breadthCm ? Number(shipmentMetricsForm.breadthCm) : undefined,
+                            heightCm: shipmentMetricsForm.heightCm ? Number(shipmentMetricsForm.heightCm) : undefined
+                          },
+                          "Shiprocket order created"
+                        )
+                      }
+                      className="sr-btn-sm primary"
+                    >
+                      {selectedOrderDetails.shiprocket?.lastError ? "Retry Create Shipment" : "Create Shipment"}
+                    </LoadingButton>
+                  )}
+
+                  {selectedOrderDetails.shiprocket?.shipmentId && !selectedOrderDetails.shiprocket?.awb && (
+                    <LoadingButton
+                      type="button"
+                      loading={activeSrAction === `${selectedOrderDetails.id}:assign-awb`}
+                      loadingText="Assigning AWB..."
+                      spinnerSize={12}
+                      disabled={shipmentActionState.loading || Boolean(activeSrAction) || isLoading(`sr:${selectedOrderDetails.id}`)}
+                      onClick={() => handleShiprocketAction(selectedOrderDetails.id, "assign-awb", {}, "AWB assigned")}
+                      className="sr-btn-sm primary"
+                    >
+                      Assign AWB
+                    </LoadingButton>
+                  )}
+
+                  {selectedOrderDetails.shiprocket?.awb &&
+                    !["Pickup Scheduled", "In Transit", "Out for Delivery", "Delivered", "Cancelled"].includes(
+                      selectedOrderDetails.shipmentStatus
+                    ) && (
+                      <LoadingButton
+                        type="button"
+                        loading={activeSrAction === `${selectedOrderDetails.id}:pickup`}
+                        loadingText="Scheduling Pickup..."
+                        spinnerSize={12}
+                        disabled={shipmentActionState.loading || Boolean(activeSrAction) || isLoading(`sr:${selectedOrderDetails.id}`)}
+                        onClick={() => handleShiprocketAction(selectedOrderDetails.id, "pickup", {}, "Pickup scheduled")}
+                        className="sr-btn-sm primary"
+                      >
+                        Schedule Pickup
+                      </LoadingButton>
+                    )}
+
+                  {selectedOrderDetails.shiprocket?.shipmentId && (
+                    <>
+                      <LoadingButton
+                        type="button"
+                        loading={activeSrAction === `${selectedOrderDetails.id}:label`}
+                        loadingText="Generating Label..."
+                        spinnerSize={12}
+                        disabled={shipmentActionState.loading || Boolean(activeSrAction) || isLoading(`sr:${selectedOrderDetails.id}`)}
+                        onClick={() => handleShiprocketAction(selectedOrderDetails.id, "label", {}, "Shipping label generated")}
+                        className="sr-btn-sm"
+                      >
+                        Generate Label
+                      </LoadingButton>
+                      <LoadingButton
+                        type="button"
+                        loading={activeSrAction === `${selectedOrderDetails.id}:manifest`}
+                        loadingText="Generating Manifest..."
+                        spinnerSize={12}
+                        disabled={shipmentActionState.loading || Boolean(activeSrAction) || isLoading(`sr:${selectedOrderDetails.id}`)}
+                        onClick={() => handleShiprocketAction(selectedOrderDetails.id, "manifest", {}, "Manifest generated")}
+                        className="sr-btn-sm"
+                      >
+                        Generate Manifest
+                      </LoadingButton>
+                    </>
+                  )}
+
+                  {selectedOrderDetails.shiprocket?.awb && (
+                    <LoadingButton
+                      type="button"
+                      loading={activeSrAction === `${selectedOrderDetails.id}:track`}
+                      loadingText="Syncing Tracking..."
+                      spinnerSize={12}
+                      disabled={shipmentActionState.loading || Boolean(activeSrAction) || isLoading(`sr:${selectedOrderDetails.id}`)}
+                      onClick={() => handleShiprocketAction(selectedOrderDetails.id, "track", {}, "Tracking synced")}
+                      className="sr-btn-sm"
+                    >
+                      Sync Tracking
+                    </LoadingButton>
+                  )}
+
+                  {selectedOrderDetails.shiprocket?.orderId &&
+                    !["Delivered", "Cancelled"].includes(selectedOrderDetails.shipmentStatus) && (
+                      <LoadingButton
+                        type="button"
+                        loading={activeSrAction === `${selectedOrderDetails.id}:cancel`}
+                        loadingText="Cancelling Shipment..."
+                        spinnerSize={12}
+                        disabled={shipmentActionState.loading || Boolean(activeSrAction) || isLoading(`sr:${selectedOrderDetails.id}`)}
+                        onClick={() => {
+                          if (confirm(`Cancel Shiprocket shipment for Order ${selectedOrderDetails.id}?`)) {
+                            handleShiprocketAction(selectedOrderDetails.id, "cancel", {}, "Shipment cancelled");
+                          }
+                        }}
+                        className="sr-btn-sm danger"
+                      >
+                        Cancel Shipment
+                      </LoadingButton>
+                    )}
+
+                  {selectedOrderDetails.shiprocket?.labelUrl && (
+                    <a
+                      href={selectedOrderDetails.shiprocket.labelUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="sr-btn-sm"
+                      style={{ textDecoration: "none" }}
+                    >
+                      View Label PDF
+                    </a>
+                  )}
+                  {selectedOrderDetails.shiprocket?.manifestUrl && (
+                    <a
+                      href={selectedOrderDetails.shiprocket.manifestUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="sr-btn-sm"
+                      style={{ textDecoration: "none" }}
+                    >
+                      View Manifest
+                    </a>
+                  )}
+                </div>
+
+                {Array.isArray(selectedOrderDetails.shiprocket?.trackingEvents) &&
+                  selectedOrderDetails.shiprocket.trackingEvents.length > 0 && (
+                    <div style={{ borderTop: "1px solid var(--adm-border)", paddingTop: "8px", display: "flex", flexDirection: "column", gap: "4px", maxHeight: "140px", overflowY: "auto" }}>
+                      <div className="admin-form-label">Latest Courier Scans</div>
+                      {selectedOrderDetails.shiprocket.trackingEvents.slice(0, 6).map((ev, i) => (
+                        <div key={i} style={{ fontSize: "11px", color: "var(--adm-text-secondary)" }}>
+                          <strong>{ev.activity || ev.status}</strong>
+                          {ev.location ? ` — ${ev.location}` : ""}
+                          {ev.date ? ` (${ev.date})` : ""}
+                        </div>
+                      ))}
+                    </div>
+                  )}
               </div>
             </div>
 
@@ -3440,7 +4892,12 @@ export default function AdminDashboardPage() {
               <h3 className="admin-modal-title">
                 Store Admin Authentication
               </h3>
-              <button onClick={() => setIsAdminLoginOpen(false)} style={{ background: "none", border: "none", color: "var(--adm-text-muted)", cursor: "pointer" }}>
+              <button
+                type="button"
+                disabled={isLoading("admin_login")}
+                onClick={() => setIsAdminLoginOpen(false)}
+                style={{ background: "none", border: "none", color: "var(--adm-text-muted)", cursor: isLoading("admin_login") ? "not-allowed" : "pointer", opacity: isLoading("admin_login") ? 0.45 : 1 }}
+              >
                 <X style={{ width: "18px", height: "18px" }} />
               </button>
             </div>
@@ -3451,12 +4908,13 @@ export default function AdminDashboardPage() {
               </div>
             )}
 
-            <form onSubmit={(e) => handleAdminSignIn(e, false)} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+            <form onSubmit={handleAdminSignIn} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
               <div className="admin-form-group">
                 <label className="admin-form-label">Admin Email</label>
                 <input
                   type="email"
                   required
+                  placeholder="Enter admin email"
                   value={adminCreds.email}
                   onChange={(e) => setAdminCreds({ ...adminCreds, email: e.target.value })}
                   className="admin-form-input"
@@ -3468,7 +4926,7 @@ export default function AdminDashboardPage() {
                 <input
                   type="password"
                   required
-                  placeholder="VmindAdmin2026!"
+                  placeholder="Enter admin password"
                   value={adminCreds.password}
                   onChange={(e) => setAdminCreds({ ...adminCreds, password: e.target.value })}
                   className="admin-form-input"
@@ -3478,19 +4936,22 @@ export default function AdminDashboardPage() {
               <div className="admin-modal-footer">
                 <button
                   type="button"
-                  onClick={() => handleAdminSignIn(null, true)}
+                  disabled={isLoading("admin_login")}
+                  onClick={() => setIsAdminLoginOpen(false)}
                   className="admin-outline-btn"
                   style={{ flex: 1, justifyContent: "center" }}
                 >
-                  Use Default Seed Admin
+                  Cancel
                 </button>
-                <button
+                <LoadingButton
                   type="submit"
+                  loading={isLoading("admin_login")}
+                  loadingText="Authenticating..."
                   className="admin-pill-btn"
                   style={{ flex: 1, justifyContent: "center" }}
                 >
                   Authenticate
-                </button>
+                </LoadingButton>
               </div>
             </form>
           </div>
@@ -3503,7 +4964,16 @@ export default function AdminDashboardPage() {
           <div className="admin-modal-box">
               <div className="admin-modal-header">
                 <h3 className="admin-modal-title">Create Promo Coupon</h3>
-                <button onClick={() => setIsAddCouponOpen(false)} style={{ background: "none", border: "none", color: "var(--adm-text-muted)", cursor: "pointer" }}>
+                <button
+                  type="button"
+                  disabled={isLoading("coupon_create")}
+                  onClick={() => {
+                    createCouponIdemKeyRef.current = "";
+                    setCouponFormError("");
+                    setIsAddCouponOpen(false);
+                  }}
+                  style={{ background: "none", border: "none", color: "var(--adm-text-muted)", cursor: isLoading("coupon_create") ? "not-allowed" : "pointer", opacity: isLoading("coupon_create") ? 0.45 : 1 }}
+                >
                 <X style={{ width: "18px", height: "18px" }} />
               </button>
             </div>
@@ -3535,22 +5005,33 @@ export default function AdminDashboardPage() {
                 />
               </div>
 
+              {couponFormError && (
+                <div className="admin-media-status error">{couponFormError}</div>
+              )}
+
               <div className="admin-modal-footer">
                 <button
                   type="button"
-                  onClick={() => setIsAddCouponOpen(false)}
+                  disabled={isLoading("coupon_create")}
+                  onClick={() => {
+                    createCouponIdemKeyRef.current = "";
+                    setCouponFormError("");
+                    setIsAddCouponOpen(false);
+                  }}
                   className="admin-outline-btn"
                   style={{ flex: 1, justifyContent: "center" }}
                 >
                   Cancel
                 </button>
-                <button
+                <LoadingButton
                   type="submit"
+                  loading={isLoading("coupon_create")}
+                  loadingText="Creating..."
                   className="admin-pill-btn"
                   style={{ flex: 1, justifyContent: "center" }}
                 >
                   Create
-                </button>
+                </LoadingButton>
               </div>
             </form>
           </div>

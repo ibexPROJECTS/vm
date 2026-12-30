@@ -1,11 +1,23 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useCart } from "@/context/CartContext";
 import { formatPrice } from "@/utils/currency";
-import { apiRequest, getAuthToken, getUserSession } from "@/utils/api";
+import {
+  apiRequest,
+  getAuthToken,
+  getUserSession,
+  buildCheckoutFingerprint,
+  persistCheckoutRecoverySession,
+  clearCheckoutRecoverySession,
+  reconcileHydratedCheckoutSession,
+  resolveReconcileTokenForOrder,
+  storeGuestTrackingToken
+} from "@/utils/api";
 import Logo from "@/components/Logo";
+import { useLoading, createIdempotencyKey } from "@/hooks/useAsyncAction";
+import { LoadingButton, InlineLoader } from "@/components/LoadingUI";
 import {
   ShieldCheck,
   Truck,
@@ -37,15 +49,26 @@ export default function CheckoutPage() {
     setShippingMethod,
     shipping,
     total,
+    isLoaded: isCartLoaded,
     clearCart,
     refreshProducts
   } = useCart();
 
   const [step, setStep] = useState("form"); // 'form' | 'confirmed'
+  const [checkoutStage, setCheckoutStage] = useState("shipping"); // 'shipping' | 'payment'
   const [placedOrder, setPlacedOrder] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [checkoutError, setCheckoutError] = useState("");
+  const [pendingVerification, setPendingVerification] = useState(null);
   const [razorpayOrderRef, setRazorpayOrderRef] = useState(null);
+  const [razorpayConfig, setRazorpayConfig] = useState({ checked: false, configured: false });
+  const [isAccountHydrated, setIsAccountHydrated] = useState(false);
+  const orderIdemKeyRef = useRef("");
+  const verifyIdemKeyRef = useRef("");
+  const demoPaymentIdRef = useRef("");
+  const reconcileTokenRef = useRef("");
+  const hydratedFingerprintRef = useRef(null);
+  const { isLoading: isActionLoading, runWithLock } = useLoading();
 
   // Promo input inside Checkout Summary
   const [promoInput, setPromoInput] = useState("");
@@ -56,6 +79,20 @@ export default function CheckoutPage() {
   const [selectedAddressId, setSelectedAddressId] = useState("");
   const [saveAddressToAccount, setSaveAddressToAccount] = useState(true);
   const [isLoggedIn, setIsLoggedIn] = useState(false);
+
+  // Live Shiprocket delivery serviceability check state
+  const [serviceability, setServiceability] = useState({
+    loading: false,
+    checkedPin: "",
+    active: false,
+    serviceable: null,
+    estimatedDelivery: "",
+    courierName: "",
+    actualBestCourierCharge: null,
+    couriers: [],
+    error: "",
+    message: ""
+  });
 
   // Interactive Prepaid Payment Modal state
   const [showPaymentModal, setShowPaymentModal] = useState(false);
@@ -76,6 +113,49 @@ export default function CheckoutPage() {
     pincode: "302012",
     phone: ""
   });
+
+  // Reconcile or reset tab-scoped checkout session ONLY after CartContext & saved address hydration finishes
+  useEffect(() => {
+    if (!isCartLoaded || !isAccountHydrated) return;
+
+    const currentFingerprint = buildCheckoutFingerprint({
+      items: cart,
+      total,
+      subtotal,
+      shippingMethod,
+      discountCode,
+      pincode: form.pincode,
+      cartLength: cart.length
+    });
+
+    if (hydratedFingerprintRef.current === null) {
+      hydratedFingerprintRef.current = currentFingerprint;
+      const result = reconcileHydratedCheckoutSession({
+        hydratedFingerprint: currentFingerprint
+      });
+      if (result.restored && result.session) {
+        reconcileTokenRef.current = result.session.reconcileToken;
+        if (result.session.razorpayOrderId) {
+          setRazorpayOrderRef((prev) => prev || { id: result.session.razorpayOrderId });
+        }
+        if (result.session.pendingVerification) {
+          setPendingVerification(result.session.pendingVerification);
+        }
+      }
+      return;
+    }
+
+    if (hydratedFingerprintRef.current !== currentFingerprint) {
+      hydratedFingerprintRef.current = currentFingerprint;
+      orderIdemKeyRef.current = "";
+      verifyIdemKeyRef.current = "";
+      demoPaymentIdRef.current = "";
+      reconcileTokenRef.current = "";
+      setRazorpayOrderRef(null);
+      setPendingVerification(null);
+      clearCheckoutRecoverySession();
+    }
+  }, [isCartLoaded, isAccountHydrated, cart, total, subtotal, shippingMethod, discountCode, form.pincode]);
 
   // Pre-fill contact details & fetch saved addresses if user is signed in
   useEffect(() => {
@@ -118,9 +198,22 @@ export default function CheckoutPage() {
         }
       } catch {
         // Offline fallback
+      } finally {
+        setIsAccountHydrated(true);
+      }
+    };
+    const fetchPayConfig = async () => {
+      try {
+        const payRes = await apiRequest("/payments/config");
+        if (payRes?.success) {
+          setRazorpayConfig({ checked: true, configured: Boolean(payRes.configured) });
+        }
+      } catch {
+        // Ignore offline fallback
       }
     };
     loadAccountData();
+    fetchPayConfig();
   }, []);
 
   const handleSelectSavedAddress = (addr) => {
@@ -141,14 +234,100 @@ export default function CheckoutPage() {
   const handleApplyPromo = async (e) => {
     e.preventDefault();
     if (!promoInput.trim()) return;
-    setIsApplyingPromo(true);
-    try {
-      const ok = await applyDiscount(promoInput);
-      if (ok) setPromoInput("");
-    } finally {
-      setIsApplyingPromo(false);
-    }
+    await runWithLock("apply_promo", async () => {
+      setIsApplyingPromo(true);
+      try {
+        const ok = await applyDiscount(promoInput);
+        if (ok) setPromoInput("");
+      } finally {
+        setIsApplyingPromo(false);
+      }
+    });
   };
+
+  const checkDeliveryServiceability = React.useCallback(
+    async (pinValue) => {
+      const cleanPin = String(pinValue || "").trim();
+      if (!/^[1-9][0-9]{5}$/.test(cleanPin)) {
+        setServiceability({
+          loading: false,
+          checkedPin: cleanPin,
+          active: false,
+          serviceable: null,
+          estimatedDelivery: "",
+          courierName: "",
+          actualBestCourierCharge: null,
+          couriers: [],
+          error: cleanPin.length >= 6 ? "Please enter a valid 6-digit Indian PIN code." : "",
+          message: ""
+        });
+        return;
+      }
+
+      await runWithLock("serviceability", async () => {
+        setServiceability((prev) => ({
+          ...prev,
+          loading: true,
+          error: "",
+          message: ""
+        }));
+
+        try {
+          const res = await apiRequest("/shipping/serviceability", {
+            method: "POST",
+            body: JSON.stringify({
+              deliveryPincode: cleanPin,
+              cod: 0,
+              items: cart.map((it) => ({
+                productId: it.productId,
+                qty: it.quantity
+              }))
+            })
+          });
+
+          setServiceability({
+            loading: false,
+            checkedPin: cleanPin,
+            active: Boolean(res?.active),
+            serviceable: res?.serviceable ?? null,
+            estimatedDelivery: res?.estimatedDelivery || "",
+            courierName: res?.recommendedCourier?.courierName || "",
+            actualBestCourierCharge:
+              res?.actualBestCourierCharge !== undefined ? res.actualBestCourierCharge : null,
+            couriers: Array.isArray(res?.couriers) ? res.couriers : [],
+            error:
+              res?.active && res?.serviceable === false
+                ? `Delivery is currently unavailable for PIN code ${cleanPin}.`
+                : "",
+            message: res?.message || ""
+          });
+        } catch (err) {
+          setServiceability({
+            loading: false,
+            checkedPin: cleanPin,
+            active: true,
+            serviceable: false,
+            estimatedDelivery: "",
+            courierName: "",
+            actualBestCourierCharge: null,
+            couriers: [],
+            error: err.message || "Unable to verify PIN code delivery serviceability.",
+            message: ""
+          });
+        }
+      });
+    },
+    [cart, runWithLock]
+  );
+
+  useEffect(() => {
+    const cleanPin = String(form.pincode || "").trim();
+    if (!/^[1-9][0-9]{5}$/.test(cleanPin)) return;
+    const timer = setTimeout(() => {
+      checkDeliveryServiceability(cleanPin);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [form.pincode, checkDeliveryServiceability]);
 
   const loadRazorpayScript = () => {
     if (typeof window === "undefined") return Promise.resolve(false);
@@ -221,79 +400,213 @@ export default function CheckoutPage() {
     razorpay_signature,
     paymentLabel
   }) => {
-    setCheckoutError("");
-    setIsSubmitting(true);
+    if (!verifyIdemKeyRef.current) {
+      verifyIdemKeyRef.current = createIdempotencyKey("rzp_verify");
+    }
 
-    try {
-      await saveAccountAddressIfNeeded();
+    await runWithLock("razorpay_verify", async () => {
+      setCheckoutError("");
+      setIsSubmitting(true);
 
-      const res = await apiRequest("/payments/razorpay/verify", {
-        method: "POST",
-        body: JSON.stringify({
+      try {
+        await saveAccountAddressIfNeeded();
+
+        const activeVerifyReconcileToken = resolveReconcileTokenForOrder(
+          razorpay_order_id,
+          reconcileTokenRef.current
+        );
+        const res = await apiRequest("/payments/razorpay/verify", {
+          method: "POST",
+          headers: {
+            "X-Idempotency-Key": verifyIdemKeyRef.current,
+            ...(activeVerifyReconcileToken ? { "X-Reconcile-Token": activeVerifyReconcileToken } : {})
+          },
+          body: JSON.stringify({
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature,
+            reconcileToken: activeVerifyReconcileToken,
+            orderData: {
+              ...buildOrderPayload(),
+              paymentLabel: paymentLabel || "Razorpay Online"
+            }
+          })
+        });
+
+        if (res?.success && res.order) {
+          verifyIdemKeyRef.current = "";
+          orderIdemKeyRef.current = "";
+          demoPaymentIdRef.current = "";
+          reconcileTokenRef.current = "";
+          clearCheckoutRecoverySession();
+          if (res.order.id && res.order.trackingToken) {
+            storeGuestTrackingToken(res.order.id, res.order.trackingToken);
+          }
+          setPendingVerification(null);
+          setPlacedOrder(res.order);
+          clearCart();
+          removeDiscount();
+          setShowPaymentModal(false);
+          setStep("confirmed");
+          refreshProducts();
+          return;
+        }
+
+        const nextPending = {
           razorpay_order_id,
           razorpay_payment_id,
           razorpay_signature,
-          orderData: {
-            ...buildOrderPayload(),
-            paymentLabel: paymentLabel || "Razorpay Online"
-          }
-        })
-      });
-
-      if (res?.success && res.order) {
-        setPlacedOrder(res.order);
-        clearCart();
-        removeDiscount();
+          paymentLabel: paymentLabel || "Razorpay Online",
+          isTimeout: false,
+          message:
+            res?.status === "finalization_in_progress" || res?.inProgress
+              ? "Your payment is confirmed and your order is currently finalizing. Click 'Check Order Status' below — do not pay again."
+              : res?.message || "Payment verification did not return a confirmed order."
+        };
+        if (activeVerifyReconcileToken) {
+          persistCheckoutRecoverySession({
+            reconcileToken: activeVerifyReconcileToken,
+            razorpayOrderId: razorpay_order_id,
+            pricingFingerprint: hydratedFingerprintRef.current || "",
+            pendingVerification: nextPending
+          });
+        }
+        setPendingVerification(nextPending);
         setShowPaymentModal(false);
-        setStep("confirmed");
-        refreshProducts();
-        return;
-      }
-    } catch (err) {
-      if (err.status) {
-        setCheckoutError(err.message || "Razorpay payment verification failed.");
+      } catch (err) {
+        const isInProgressOrRecoverable =
+          err.status === 409 &&
+          Boolean(
+            err.data?.code === "FINALIZATION_IN_PROGRESS" ||
+              err.data?.status === "finalization_in_progress" ||
+              err.data?.retryable ||
+              err.data?.recoverable
+          );
+        if (err.status && err.status >= 400 && err.status < 500 && !isInProgressOrRecoverable) {
+          verifyIdemKeyRef.current = "";
+          orderIdemKeyRef.current = "";
+          demoPaymentIdRef.current = "";
+          reconcileTokenRef.current = "";
+          clearCheckoutRecoverySession();
+          setPendingVerification(null);
+          setCheckoutError(err.message || "Razorpay payment verification failed.");
+          setShowPaymentModal(false);
+          return;
+        }
+        // Network error, timeout, 5xx, or 409 finalization_in_progress/recoverable: preserve cart & token for safe reconciliation
+        const transientPending = {
+          razorpay_order_id,
+          razorpay_payment_id,
+          razorpay_signature,
+          paymentLabel: paymentLabel || "Razorpay Online",
+          isTimeout: Boolean(err.isTimeout),
+          message: isInProgressOrRecoverable
+            ? err.data?.message ||
+              "Your payment was received and order finalization is currently in progress. Click 'Check Order Status' below — do not pay again."
+            : err.isTimeout
+            ? "Verification request timed out. Your payment may still have succeeded — do not double-pay. Check status or retry verification below."
+            : err.message ||
+              "Connection interrupted while verifying payment. Your cart has been preserved so you can check order status or retry verification."
+        };
+        const activeTransientToken = resolveReconcileTokenForOrder(
+          razorpay_order_id,
+          reconcileTokenRef.current
+        );
+        if (activeTransientToken) {
+          persistCheckoutRecoverySession({
+            reconcileToken: activeTransientToken,
+            razorpayOrderId: razorpay_order_id,
+            pricingFingerprint: hydratedFingerprintRef.current || "",
+            pendingVerification: transientPending
+          });
+        }
+        setPendingVerification(transientPending);
         setShowPaymentModal(false);
+      } finally {
         setIsSubmitting(false);
-        return;
       }
-      // Offline fallback if Express backend isn't reachable
-      const newOrderId = `VM-${Math.floor(100000 + Math.random() * 900000)}`;
-      const fallbackOrder = {
-        id: newOrderId,
-        awb: `BLUEDART-${Math.floor(1000000 + Math.random() * 9000000)}`,
-        customer: `${form.firstName} ${form.lastName}`.trim(),
-        email: form.email,
-        address: `${form.address}, ${form.city}, ${form.state} - ${form.pincode}`,
-        payment: paymentLabel || `Razorpay (${gatewayTab.toUpperCase()})`,
-        paymentStatus: "Paid",
-        paymentId: razorpay_payment_id,
-        razorpayOrderId: razorpay_order_id,
-        razorpayPaymentId: razorpay_payment_id,
-        shippingMethod,
-        shipping,
-        subtotal,
-        discountCode,
-        discountAmount,
-        total,
-        items: cart.map((it) => ({
-          name: it.name,
-          size: it.size,
-          qty: it.quantity,
-          price: it.price
-        })),
-        date: new Date().toLocaleDateString("en-IN", {
-          day: "2-digit",
-          month: "short",
-          year: "numeric"
-        })
-      };
-      setPlacedOrder(fallbackOrder);
-      clearCart();
-      removeDiscount();
-      setShowPaymentModal(false);
-      setStep("confirmed");
-    } finally {
-      setIsSubmitting(false);
+    });
+  };
+
+  const handleReconcilePendingOrder = async () => {
+    if (!pendingVerification) return;
+    await runWithLock("razorpay_reconcile", async () => {
+      setCheckoutError("");
+      try {
+        const params = new URLSearchParams();
+        if (pendingVerification.razorpay_payment_id) {
+          params.set("paymentId", pendingVerification.razorpay_payment_id);
+        }
+        if (pendingVerification.razorpay_order_id) {
+          params.set("razorpayOrderId", pendingVerification.razorpay_order_id);
+        }
+        if (verifyIdemKeyRef.current) {
+          params.set("idempotencyKey", verifyIdemKeyRef.current);
+        }
+        const activeReconcileToken = resolveReconcileTokenForOrder(
+          pendingVerification.razorpay_order_id,
+          reconcileTokenRef.current
+        );
+        const rec = await apiRequest(`/payments/razorpay/reconcile?${params.toString()}`, {
+          headers: activeReconcileToken ? { "X-Reconcile-Token": activeReconcileToken } : {}
+        });
+        if (rec?.success && rec.found && rec.order) {
+          verifyIdemKeyRef.current = "";
+          orderIdemKeyRef.current = "";
+          demoPaymentIdRef.current = "";
+          reconcileTokenRef.current = "";
+          clearCheckoutRecoverySession();
+          if (rec.order.id && rec.order.trackingToken) {
+            storeGuestTrackingToken(rec.order.id, rec.order.trackingToken);
+          }
+          setPendingVerification(null);
+          setPlacedOrder(rec.order);
+          clearCart();
+          removeDiscount();
+          setStep("confirmed");
+          refreshProducts();
+          return;
+        }
+        setPendingVerification((prev) =>
+          prev
+            ? {
+                ...prev,
+                message:
+                  "No finalized order found yet for this payment reference. Click 'Retry Verification' to confirm safely."
+              }
+            : null
+        );
+      } catch (err) {
+        setCheckoutError(err.message || "Unable to reach server to check payment status.");
+      }
+    });
+  };
+
+  const handleProceedToPayment = async (e) => {
+    e.preventDefault();
+    setCheckoutError("");
+    setGatewayError("");
+
+    if (!form.email.trim() || !form.firstName.trim() || !form.address.trim() || !form.city.trim() || !form.phone.trim()) {
+      setCheckoutError("Please complete all required contact and shipping address fields.");
+      return;
+    }
+
+    if (!/^[1-9][0-9]{5}$/.test(String(form.pincode || "").trim())) {
+      setCheckoutError("Please enter a valid 6-digit Indian PIN code before proceeding.");
+      return;
+    }
+
+    if (serviceability.active && serviceability.serviceable === false) {
+      setCheckoutError(
+        serviceability.error || "Delivery is unavailable for this PIN code. Please choose a different shipping address."
+      );
+      return;
+    }
+
+    setCheckoutStage("payment");
+    if (typeof window !== "undefined") {
+      window.scrollTo({ top: 0, behavior: "smooth" });
     }
   };
 
@@ -301,84 +614,117 @@ export default function CheckoutPage() {
     e.preventDefault();
     setCheckoutError("");
     setGatewayError("");
-    setIsSubmitting(true);
 
-    try {
-      const orderInit = await apiRequest("/payments/razorpay/order", {
-        method: "POST",
-        body: JSON.stringify({
-          items: cart.map((item) => ({
-            productId: item.productId,
-            name: item.name,
-            size: item.size,
-            qty: item.quantity,
-            price: item.price
-          })),
-          discountCode,
-          shippingMethod
-        })
-      });
+    if (!/^[1-9][0-9]{5}$/.test(String(form.pincode || "").trim())) {
+      setCheckoutError("Please enter a valid 6-digit Indian PIN code before proceeding.");
+      setCheckoutStage("shipping");
+      return;
+    }
 
-      if (orderInit?.mode === "live" && orderInit.keyId && orderInit.razorpayOrder) {
-        const scriptLoaded = await loadRazorpayScript();
-        if (!scriptLoaded || !window.Razorpay) {
-          setCheckoutError("Unable to load Razorpay Checkout SDK. Please check your connection and try again.");
-          setIsSubmitting(false);
+    if (serviceability.active && serviceability.serviceable === false) {
+      setCheckoutError(
+        serviceability.error || "Delivery is unavailable for this PIN code. Please choose a different shipping address."
+      );
+      setCheckoutStage("shipping");
+      return;
+    }
+
+    if (!orderIdemKeyRef.current) {
+      orderIdemKeyRef.current = createIdempotencyKey("rzp_order");
+    }
+
+    await runWithLock("razorpay_order", async () => {
+      setIsSubmitting(true);
+
+      try {
+        const orderInit = await apiRequest("/payments/razorpay/order", {
+          method: "POST",
+          headers: { "X-Idempotency-Key": orderIdemKeyRef.current },
+          body: JSON.stringify({
+            ...buildOrderPayload(),
+            pincode: form.pincode,
+            discountCode,
+            shippingMethod
+          })
+        });
+
+        if (orderInit?.reconcileToken) {
+          const initFp = buildCheckoutFingerprint({
+            items: cart,
+            total,
+            subtotal,
+            shippingMethod,
+            discountCode,
+            pincode: form.pincode,
+            cartLength: cart.length
+          });
+          hydratedFingerprintRef.current = initFp;
+          reconcileTokenRef.current = orderInit.reconcileToken;
+          persistCheckoutRecoverySession({
+            reconcileToken: orderInit.reconcileToken,
+            razorpayOrderId: orderInit.razorpayOrder?.id || "",
+            pricingFingerprint: initFp,
+            pendingVerification: null
+          });
+        }
+
+        if (orderInit?.mode === "live" && orderInit.keyId && orderInit.razorpayOrder) {
+          const scriptLoaded = await loadRazorpayScript();
+          if (!scriptLoaded || !window.Razorpay) {
+            setCheckoutError("Unable to load Razorpay Checkout SDK. Please check your connection and try again.");
+            setIsSubmitting(false);
+            return;
+          }
+
+          const rzp = new window.Razorpay({
+            key: orderInit.keyId,
+            amount: orderInit.razorpayOrder.amount,
+            currency: orderInit.razorpayOrder.currency || "INR",
+            name: "V-MIND FASHION",
+            description: "Heavyweight Streetwear & Apparel",
+            image: "/brand/vmind_emblem.png",
+            order_id: orderInit.razorpayOrder.id,
+            prefill: {
+              name: `${form.firstName} ${form.lastName}`.trim(),
+              email: form.email,
+              contact: form.phone
+            },
+            theme: {
+              color: "#11716c"
+            },
+            modal: {
+              ondismiss: () => setIsSubmitting(false)
+            },
+            handler: (response) => {
+              verifyRazorpayPaymentOnBackend({
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+                paymentLabel: "Razorpay Online"
+              });
+            }
+          });
+
+          rzp.on("payment.failed", (resp) => {
+            setCheckoutError(resp?.error?.description || "Razorpay payment failed. Please try again.");
+            setIsSubmitting(false);
+          });
+          rzp.open();
           return;
         }
 
-        const rzp = new window.Razorpay({
-          key: orderInit.keyId,
-          amount: orderInit.razorpayOrder.amount,
-          currency: orderInit.razorpayOrder.currency || "INR",
-          name: "V-MIND FASHION",
-          description: "Heavyweight Streetwear & Apparel",
-          image: "/brand/vmind_emblem.png",
-          order_id: orderInit.razorpayOrder.id,
-          prefill: {
-            name: `${form.firstName} ${form.lastName}`.trim(),
-            email: form.email,
-            contact: form.phone
-          },
-          theme: {
-            color: "#11716c"
-          },
-          modal: {
-            ondismiss: () => setIsSubmitting(false)
-          },
-          handler: (response) => {
-            verifyRazorpayPaymentOnBackend({
-              razorpay_order_id: response.razorpay_order_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-              paymentLabel: "Razorpay Online"
-            });
-          }
-        });
-
-        rzp.on("payment.failed", (resp) => {
-          setCheckoutError(resp?.error?.description || "Razorpay payment failed. Please try again.");
-          setIsSubmitting(false);
-        });
-        rzp.open();
-        return;
-      }
-
-      if (orderInit?.razorpayOrder) {
-        setRazorpayOrderRef(orderInit.razorpayOrder);
-      }
-      setIsSubmitting(false);
-      setShowPaymentModal(true);
-    } catch (err) {
-      if (err.status) {
-        setCheckoutError(err.message || "Could not initialize Razorpay checkout.");
+        if (orderInit?.razorpayOrder) {
+          setRazorpayOrderRef(orderInit.razorpayOrder);
+        }
         setIsSubmitting(false);
-        return;
+        setShowPaymentModal(true);
+      } catch (err) {
+        setCheckoutError(
+          err.message || "Unable to reach V-MIND payment server. Please check your connection and retry."
+        );
+        setIsSubmitting(false);
       }
-      setRazorpayOrderRef({ id: `order_demo_${Date.now().toString(36)}` });
-      setIsSubmitting(false);
-      setShowPaymentModal(true);
-    }
+    });
   };
 
   const handleConfirmPrepaid = (e) => {
@@ -398,7 +744,10 @@ export default function CheckoutPage() {
     }
 
     const demoOrderId = razorpayOrderRef?.id || `order_demo_${Date.now().toString(36)}`;
-    const demoPaymentId = `pay_demo_${Date.now().toString(36)}`;
+    if (!demoPaymentIdRef.current) {
+      demoPaymentIdRef.current = `pay_demo_${Date.now().toString(36)}`;
+    }
+    const demoPaymentId = demoPaymentIdRef.current;
     verifyRazorpayPaymentOnBackend({
       razorpay_order_id: demoOrderId,
       razorpay_payment_id: demoPaymentId,
@@ -444,8 +793,10 @@ export default function CheckoutPage() {
               <span className="font-mono font-extrabold text-neutral-900">{placedOrder.id}</span>
             </div>
             <div>
-              <span className="text-[10px] font-bold uppercase text-neutral-500 block">BlueDart AWB</span>
-              <span className="font-mono font-bold text-neutral-800">{placedOrder.awb || "Pending"}</span>
+              <span className="text-[10px] font-bold uppercase text-neutral-500 block">Courier AWB</span>
+              <span className="font-mono font-bold text-neutral-800">
+                {placedOrder.shiprocket?.awb || placedOrder.awb || "Pending Assignment"}
+              </span>
             </div>
             <div>
               <span className="text-[10px] font-bold uppercase text-neutral-500 block">Payment</span>
@@ -568,11 +919,19 @@ export default function CheckoutPage() {
     <div className="min-h-screen bg-[#fafafa]">
       {/* Checkout Step Progress Bar */}
       <div className="ec-checkout-steps">
-        <span className="ec-checkout-step active">1. Shipping &amp; Address</span>
+        <button
+          type="button"
+          onClick={() => setCheckoutStage("shipping")}
+          className={`ec-checkout-step active cursor-pointer bg-transparent border-0`}
+        >
+          1. Shiprocket Shipping
+        </button>
         <span>&rarr;</span>
-        <span className="ec-checkout-step active">2. Delivery &amp; Payment</span>
+        <span className={`ec-checkout-step ${checkoutStage === "payment" ? "active" : ""}`}>
+          2. Razorpay Payment
+        </span>
         <span>&rarr;</span>
-        <span className="ec-checkout-step">3. Tax Invoice</span>
+        <span className="ec-checkout-step">3. Order Confirmed</span>
       </div>
 
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12">
@@ -592,9 +951,10 @@ export default function CheckoutPage() {
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-10">
-          {/* LEFT: Checkout Form (Span 7) */}
+          {/* LEFT: Two-Step Shiprocket Shipping -> Razorpay Payment (Span 7) */}
           <div className="lg:col-span-7 space-y-6">
-            <form onSubmit={handleCheckoutSubmit} className="space-y-6">
+            {checkoutStage === "shipping" ? (
+              <form onSubmit={handleProceedToPayment} className="space-y-6">
               {/* Contact Information */}
               <div className="bg-white p-6 rounded-lg border border-neutral-200 shadow-xs space-y-4">
                 <div className="flex items-center justify-between">
@@ -760,19 +1120,79 @@ export default function CheckoutPage() {
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-neutral-700 mb-1">PIN Code</label>
-                    <input
-                      type="text"
-                      required
-                      value={form.pincode}
-                      onChange={(e) => setForm({ ...form, pincode: e.target.value })}
-                      className="w-full px-3 py-2 text-xs border border-neutral-300 rounded focus:border-[#11716c] focus:outline-hidden"
-                    />
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        required
+                        maxLength={6}
+                        value={form.pincode}
+                        onChange={(e) => setForm({ ...form, pincode: e.target.value.replace(/\D/g, "") })}
+                        className="w-full px-3 py-2 text-xs border border-neutral-300 rounded focus:border-[#11716c] focus:outline-hidden font-mono"
+                      />
+                      <LoadingButton
+                        type="button"
+                        onClick={() => checkDeliveryServiceability(form.pincode)}
+                        loading={serviceability.loading || isActionLoading("serviceability")}
+                        loadingText="Checking..."
+                        spinnerSize={12}
+                        className="px-2.5 py-2 text-[10px] font-bold uppercase rounded border border-neutral-300 text-neutral-700 hover:border-[#11716c] hover:text-[#11716c] shrink-0"
+                      >
+                        Check
+                      </LoadingButton>
+                    </div>
                   </div>
                 </div>
 
+                {(serviceability.loading || isActionLoading("serviceability")) && (
+                  <div className="p-2.5 bg-neutral-50 border border-neutral-200 rounded text-[11px] font-semibold text-neutral-700 flex items-center gap-2">
+                    <InlineLoader size={13} label="Checking Shiprocket delivery serviceability..." />
+                  </div>
+                )}
+
+                {serviceability.error && (
+                  <div className="p-2.5 bg-rose-50 border border-rose-200 rounded text-[11px] font-semibold text-rose-700">
+                    {serviceability.error}
+                  </div>
+                )}
+
+                {!serviceability.error && serviceability.active && serviceability.serviceable === true && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded text-[11px] text-emerald-800 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold">
+                        Shiprocket Serviceable: PIN {serviceability.checkedPin}
+                        {serviceability.courierName ? ` (${serviceability.courierName})` : ""}
+                      </span>
+                      {serviceability.estimatedDelivery && (
+                        <span className="font-semibold">
+                          Est. Delivery: {serviceability.estimatedDelivery}
+                        </span>
+                      )}
+                    </div>
+                    {Array.isArray(serviceability.couriers) && serviceability.couriers.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {serviceability.couriers.slice(0, 3).map((c) => (
+                          <span
+                            key={c.courierId || c.courierName}
+                            className="px-2 py-0.5 rounded bg-white border border-emerald-200 text-[10px] font-semibold text-emerald-900"
+                          >
+                            {c.courierName}
+                            {c.estimatedDeliveryDays ? ` (${c.estimatedDeliveryDays}d)` : ""}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!serviceability.error && !serviceability.loading && serviceability.checkedPin && !serviceability.active && serviceability.message && (
+                  <div className="p-2.5 bg-neutral-50 border border-neutral-200 rounded text-[11px] text-neutral-600">
+                    {serviceability.message} Standard prepaid shipping rules apply.
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                    Mobile Phone (for BlueDart SMS alerts)
+                    Mobile Phone (for Courier SMS alerts)
                   </label>
                   <input
                     type="tel"
@@ -821,7 +1241,7 @@ export default function CheckoutPage() {
                         <span className="text-xs font-bold text-neutral-900 block">
                           Standard Pan-India Dispatch (2–5 Business Days)
                         </span>
-                        <span className="text-[11px] text-neutral-500">Tracked via BlueDart / Delhivery</span>
+                        <span className="text-[11px] text-neutral-500">Tracked via Shiprocket Courier Partners</span>
                       </div>
                     </div>
                     <span className="text-xs font-extrabold text-emerald-700">FREE</span>
@@ -856,16 +1276,77 @@ export default function CheckoutPage() {
                 </div>
               </div>
 
-              {/* Payment Method Selection (Razorpay Prepaid) */}
+              {checkoutError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded text-xs font-semibold">
+                  {checkoutError}
+                </div>
+              )}
+
+              <LoadingButton
+                type="submit"
+                loading={serviceability.loading || isActionLoading("serviceability")}
+                loadingText="Checking Shiprocket Delivery..."
+                disabled={serviceability.active && serviceability.serviceable === false}
+                className="firvt-pill-btn w-full bg-[#11716c] hover:bg-[#0c5652] text-white py-4 text-xs font-bold tracking-widest shadow-md"
+              >
+                Continue to Razorpay Payment &rarr;
+              </LoadingButton>
+            </form>
+            ) : (
+            <form onSubmit={handleCheckoutSubmit} className="space-y-6">
+              {/* Step 1 Summary Card */}
+              <div className="bg-white p-5 rounded-lg border border-neutral-200 shadow-xs space-y-3 text-xs">
+                <div className="flex items-center justify-between border-b border-neutral-100 pb-2.5">
+                  <span className="font-bold uppercase tracking-wider text-neutral-900 flex items-center gap-1.5">
+                    <Truck className="w-4 h-4 text-[#11716c]" />
+                    <span>Shipping Confirmed (Shiprocket Check)</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCheckoutStage("shipping")}
+                    className="text-[11px] font-bold uppercase text-[#11716c] hover:underline cursor-pointer"
+                  >
+                    Edit Shipping
+                  </button>
+                </div>
+                <div className="text-neutral-700 space-y-1">
+                  <p className="font-semibold text-neutral-900">
+                    {form.firstName} {form.lastName} &bull; {form.phone}
+                  </p>
+                  <p>
+                    {form.address}
+                    {form.apartment ? `, ${form.apartment}` : ""}, {form.city}, {form.state} -{" "}
+                    <span className="font-mono font-bold">{form.pincode}</span>
+                  </p>
+                  <p className="text-[11px] text-neutral-500">
+                    Delivery Method:{" "}
+                    <span className="font-semibold text-neutral-800">
+                      {shippingMethod === "express" ? "Priority Express Air" : "Standard Pan-India Dispatch"}
+                    </span>
+                    {serviceability.courierName ? ` • Courier: ${serviceability.courierName}` : ""}
+                    {serviceability.estimatedDelivery ? ` • ETD: ${serviceability.estimatedDelivery}` : ""}
+                  </p>
+                </div>
+              </div>
+
+              {/* Payment Method Selection (Razorpay Payment Step) */}
               <div className="bg-white p-6 rounded-lg border border-neutral-200 shadow-xs space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between flex-wrap gap-2">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-neutral-900">
-                    4. Razorpay Secure Payment
+                    Razorpay Secure Payment Page
                   </h3>
                   <span className="text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-emerald-50 text-[#11716c] border border-emerald-200">
-                    Powered by Razorpay
+                    {razorpayConfig.configured ? "Live Razorpay Checkout" : "Razorpay Test Sandbox"}
                   </span>
                 </div>
+
+                {razorpayConfig.checked && !razorpayConfig.configured && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded text-[11px] text-amber-800">
+                    Live Razorpay keys (<code>RAZORPAY_KEY_ID</code> and <code>RAZORPAY_KEY_SECRET</code>) are not yet set in{" "}
+                    <code>backend/.env</code>. Test Sandbox modal will open cleanly until keys are added.
+                  </div>
+                )}
+
                 <div className="space-y-2">
                   {[
                     {
@@ -914,20 +1395,79 @@ export default function CheckoutPage() {
                 </div>
               </div>
 
+              {isActionLoading("razorpay_verify") && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded text-xs font-semibold flex items-center gap-2">
+                  <InlineLoader size={14} label="Verifying Razorpay payment signature &amp; finalizing your order..." />
+                </div>
+              )}
+
+              {pendingVerification && (
+                <div role="alert" className="p-4 bg-amber-50 border border-amber-300 text-amber-950 rounded-md space-y-3 text-xs">
+                  <div className="font-bold uppercase tracking-wider text-amber-900">
+                    Payment Verification Pending
+                  </div>
+                  <p className="leading-relaxed">{pendingVerification.message}</p>
+                  {pendingVerification.razorpay_payment_id && (
+                    <p className="font-mono text-[11px] text-amber-900">
+                      Reference: {pendingVerification.razorpay_payment_id}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <LoadingButton
+                      type="button"
+                      loading={isActionLoading("razorpay_verify")}
+                      loadingText="Retrying Verification..."
+                      disabled={isActionLoading("razorpay_reconcile")}
+                      onClick={() => verifyRazorpayPaymentOnBackend(pendingVerification)}
+                      className="px-4 py-2 rounded bg-[#11716c] hover:bg-[#0c5652] text-white text-[11px] font-bold uppercase"
+                    >
+                      Retry Verification &amp; Finalize
+                    </LoadingButton>
+                    <LoadingButton
+                      type="button"
+                      loading={isActionLoading("razorpay_reconcile")}
+                      loadingText="Checking Status..."
+                      disabled={isActionLoading("razorpay_verify")}
+                      onClick={handleReconcilePendingOrder}
+                      className="px-4 py-2 rounded border border-amber-600 text-amber-950 bg-white hover:bg-amber-100 text-[11px] font-bold uppercase"
+                    >
+                      Check Order Status
+                    </LoadingButton>
+                  </div>
+                </div>
+              )}
+
               {checkoutError && (
                 <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded text-xs font-semibold">
                   {checkoutError}
                 </div>
               )}
 
-              <button
-                type="submit"
-                disabled={isSubmitting}
-                className="firvt-pill-btn w-full bg-[#11716c] hover:bg-[#0c5652] text-white py-4 text-xs font-bold tracking-widest shadow-md disabled:opacity-50 cursor-pointer"
-              >
-                {isSubmitting ? "Connecting to Razorpay..." : `Pay with Razorpay (${formatPrice(total)})`}
-              </button>
+              <div className="flex gap-3">
+                <button
+                  type="button"
+                  disabled={isSubmitting || isActionLoading("razorpay_order") || isActionLoading("razorpay_verify")}
+                  onClick={() => setCheckoutStage("shipping")}
+                  className="firvt-pill-btn px-5 py-4 border border-neutral-300 text-neutral-800 hover:border-neutral-900 text-xs font-bold uppercase cursor-pointer disabled:opacity-50"
+                >
+                  &larr; Back
+                </button>
+                <LoadingButton
+                  type="submit"
+                  loading={isSubmitting || isActionLoading("razorpay_order") || isActionLoading("razorpay_verify")}
+                  loadingText={
+                    isActionLoading("razorpay_verify")
+                      ? "Verifying & Placing Order..."
+                      : "Connecting to Razorpay..."
+                  }
+                  disabled={serviceability.active && serviceability.serviceable === false}
+                  className="firvt-pill-btn flex-1 bg-[#11716c] hover:bg-[#0c5652] text-white py-4 text-xs font-bold tracking-widest shadow-md"
+                >
+                  Pay {formatPrice(total)} with Razorpay
+                </LoadingButton>
+              </div>
             </form>
+            )}
           </div>
 
           {/* RIGHT: Order Summary + Coupon Box (Span 5) */}
@@ -986,13 +1526,14 @@ export default function CheckoutPage() {
                         onChange={(e) => setPromoInput(e.target.value)}
                         className="flex-1 px-3 py-2 text-xs border border-neutral-300 rounded focus:border-[#11716c] focus:outline-hidden uppercase font-mono"
                       />
-                      <button
+                      <LoadingButton
                         type="submit"
-                        disabled={isApplyingPromo}
+                        loading={isApplyingPromo || isActionLoading("apply_promo")}
+                        loadingText="Applying..."
                         className="px-4 py-2 rounded bg-neutral-900 hover:bg-[#11716c] text-white text-xs font-bold uppercase cursor-pointer transition-colors"
                       >
                         Apply
-                      </button>
+                      </LoadingButton>
                     </div>
                     {discountError && (
                       <p className="text-[11px] font-semibold text-rose-600">{discountError}</p>
@@ -1049,8 +1590,15 @@ export default function CheckoutPage() {
               </div>
               <button
                 type="button"
+                disabled={isSubmitting || isActionLoading("razorpay_verify")}
                 onClick={() => setShowPaymentModal(false)}
-                style={{ background: "none", border: "none", color: "#94a3b8", cursor: "pointer" }}
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "#94a3b8",
+                  cursor: isSubmitting || isActionLoading("razorpay_verify") ? "not-allowed" : "pointer",
+                  opacity: isSubmitting || isActionLoading("razorpay_verify") ? 0.4 : 1
+                }}
                 aria-label="Close payment gateway"
               >
                 <X className="w-5 h-5" />
@@ -1201,13 +1749,14 @@ export default function CheckoutPage() {
                 </div>
               )}
 
-              <button
+              <LoadingButton
                 type="submit"
-                disabled={isSubmitting}
-                className="firvt-pill-btn w-full bg-[#11716c] hover:bg-[#0c5652] text-white py-3.5 text-xs font-bold tracking-wider cursor-pointer disabled:opacity-50"
+                loading={isSubmitting || isActionLoading("razorpay_verify")}
+                loadingText="Verifying Transaction..."
+                className="firvt-pill-btn w-full bg-[#11716c] hover:bg-[#0c5652] text-white py-3.5 text-xs font-bold tracking-wider cursor-pointer"
               >
-                {isSubmitting ? "Verifying Transaction..." : `Authorize & Pay ${formatPrice(total)}`}
-              </button>
+                Authorize &amp; Pay {formatPrice(total)}
+              </LoadingButton>
             </form>
           </div>
         </div>

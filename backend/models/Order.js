@@ -132,17 +132,36 @@ const orderSchema = new mongoose.Schema(
     },
     razorpayPaymentId: {
       type: String,
-      index: true,
       default: ""
     },
     razorpaySignature: {
       type: String,
       default: ""
     },
+    idempotencyKey: {
+      type: String,
+      unique: true,
+      sparse: true
+    },
     status: {
       type: String,
       enum: ["Processing", "Shipped", "Delivered", "Cancelled"],
       default: "Processing"
+    },
+    shipmentStatus: {
+      type: String,
+      enum: [
+        "Not Created",
+        "Created",
+        "AWB Assigned",
+        "Pickup Scheduled",
+        "In Transit",
+        "Out for Delivery",
+        "Delivered",
+        "Cancelled",
+        "Delivery Exception"
+      ],
+      default: "Not Created"
     },
     cancellationReason: {
       type: String,
@@ -152,21 +171,99 @@ const orderSchema = new mongoose.Schema(
       type: Date,
       default: null
     },
+    cancellationState: {
+      type: String,
+      enum: ["none", "cancel_pending_provider", "cancel_failed", "completed"],
+      default: "none"
+    },
+    inventoryRestored: {
+      type: Boolean,
+      default: false
+    },
+    restoredProductIds: {
+      type: [String],
+      default: []
+    },
+    rollbackStatus: {
+      type: String,
+      enum: ["none", "succeeded", "failed"],
+      default: "none"
+    },
+    rollbackErrors: {
+      type: [String],
+      default: []
+    },
     awb: {
       type: String,
-      default: () => `BLUEDART-${Math.floor(1000000 + Math.random() * 9000000)}`
+      default: ""
     },
     estimatedDelivery: {
       type: String,
-      default: "2-3 business days"
+      default: ""
     },
     origin: {
       type: String,
       default: "V-MIND Warehouse, Jaipur, Rajasthan"
+    },
+    shiprocket: {
+      orderId: { type: Number, default: null, index: true },
+      shipmentId: { type: Number, default: null, index: true },
+      channelOrderId: { type: String, default: "" },
+      awb: { type: String, default: "", index: true },
+      courierId: { type: Number, default: null },
+      courierName: { type: String, default: "" },
+      actualCourierCharge: { type: Number, default: null },
+      etd: { type: String, default: "" },
+      pickupTokenNumber: { type: String, default: "" },
+      pickupScheduledDate: { type: String, default: "" },
+      labelUrl: { type: String, default: "" },
+      manifestUrl: { type: String, default: "" },
+      lastError: { type: String, default: "" },
+      lastSyncedAt: { type: Date, default: null },
+      lastTrackingSyncAt: { type: Date, default: null },
+      trackingSyncLockKey: { type: String, default: "" },
+      trackingSyncExpiresAt: { type: Date, default: null },
+      bookingLockKey: { type: String, default: "" },
+      lockOperation: { type: String, default: "" },
+      lockAcquiredAt: { type: Date, default: null },
+      lockExpiresAt: { type: Date, default: null },
+      operationState: { type: String, default: "idle" },
+      pendingOperation: { type: String, default: "" },
+      weightKg: { type: Number, default: null },
+      lengthCm: { type: Number, default: null },
+      breadthCm: { type: Number, default: null },
+      heightCm: { type: Number, default: null },
+      processedWebhookKeys: { type: [String], default: [] },
+      trackingEvents: {
+        type: [
+          {
+            date: { type: String, default: "" },
+            status: { type: String, default: "" },
+            activity: { type: String, default: "" },
+            location: { type: String, default: "" },
+            srStatus: { type: String, default: "" }
+          }
+        ],
+        default: []
+      }
     }
   },
   {
     timestamps: true
+  }
+);
+
+orderSchema.index(
+  { razorpayPaymentId: 1 },
+  {
+    name: "razorpayPaymentId_partial_unique_v1",
+    unique: true,
+    partialFilterExpression: {
+      razorpayPaymentId: {
+        $type: "string",
+        $gt: ""
+      }
+    }
   }
 );
 

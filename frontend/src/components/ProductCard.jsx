@@ -3,14 +3,17 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { formatPrice } from "@/utils/currency";
+import { optimizeMediaUrl } from "@/utils/media";
 import { useCart } from "@/context/CartContext";
+import { InlineLoader } from "@/components/LoadingUI";
 import { ShoppingBag, Star, Check, Heart } from "lucide-react";
 
 export default function ProductCard({ product }) {
-  const { addToCart, setQuickAddProduct, isWishlisted, toggleWishlist } = useCart();
+  const { addToCart, setQuickAddProduct, isWishlisted, isWishlistLoading, toggleWishlist } = useCart();
   const [isHovered, setIsHovered] = useState(false);
   const [isAdded, setIsAdded] = useState(false);
   const saved = isWishlisted(product.id);
+  const wishlistBusy = isWishlistLoading(product.id);
   const stockCount = typeof product.stock === "number" ? product.stock : 15;
   const isOutOfStock = stockCount <= 0;
 
@@ -38,7 +41,7 @@ export default function ProductCard({ product }) {
         <Link href={`/products/${product.id}`} className="block w-full h-full">
           {/* Primary Studio Image */}
           <img
-            src={product.primaryImage}
+            src={optimizeMediaUrl(product.primaryImage, { width: 800 })}
             alt={product.name}
             className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
               isHovered && product.hoverImage ? "opacity-0" : "opacity-100"
@@ -49,7 +52,7 @@ export default function ProductCard({ product }) {
           {/* Hover Secondary Studio Image */}
           {product.hoverImage && (
             <img
-              src={product.hoverImage}
+              src={optimizeMediaUrl(product.hoverImage, { width: 800 })}
               alt={`${product.name} alternate view`}
               className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
                 isHovered ? "opacity-100" : "opacity-0"
@@ -86,15 +89,18 @@ export default function ProductCard({ product }) {
         {/* Wishlist Heart Button */}
         <button
           type="button"
+          disabled={wishlistBusy}
           onClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
             toggleWishlist(product.id);
           }}
+          aria-busy={wishlistBusy}
           aria-label={saved ? `Remove ${product.name} from wishlist` : `Save ${product.name} to wishlist`}
           className={`ec-heart-btn ${saved ? "active" : ""}`}
+          style={{ opacity: wishlistBusy ? 0.75 : undefined, cursor: wishlistBusy ? "wait" : "pointer" }}
         >
-          <Heart className="w-4 h-4" fill={saved ? "currentColor" : "none"} />
+          {wishlistBusy ? <InlineLoader size={14} /> : <Heart className="w-4 h-4" fill={saved ? "currentColor" : "none"} />}
         </button>
 
         {/* Quick Size Selection Overlay on Hover (Desktop) */}

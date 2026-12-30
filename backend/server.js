@@ -3,11 +3,20 @@ const express = require("express");
 const cors = require("cors");
 const mongoose = require("mongoose");
 const connectDB = require("./config/db");
+const {
+  isProductionRuntime,
+  validateStartupEnvironment,
+  ensureOrderIndexesInitialized,
+  getOrderIndexStatus,
+  sanitizeMongoErrorMessage
+} = connectDB;
+const Order = require("./models/Order");
 const { ensureDatabaseSeeded } = require("./seed");
 const {
   securityHeaders,
   sanitizeInput,
-  createRateLimiter
+  createRateLimiter,
+  resolveTrustProxySetting
 } = require("./middleware/security");
 
 const authRoutes = require("./routes/authRoutes");
@@ -18,18 +27,24 @@ const couponRoutes = require("./routes/couponRoutes");
 const configRoutes = require("./routes/configRoutes");
 const contactRoutes = require("./routes/contactRoutes");
 const adminRoutes = require("./routes/adminRoutes");
+const mediaRoutes = require("./routes/mediaRoutes");
+const shippingRoutes = require("./routes/shippingRoutes");
 
 const app = express();
-const isProduction = process.env.NODE_ENV === "production";
+const isProduction = isProductionRuntime();
 
-// Fail fast if critical secrets are missing in production
+// Fail fast if critical startup invariants are violated in production
 if (isProduction && (!process.env.JWT_SECRET || process.env.JWT_SECRET.trim().length < 16)) {
   console.error("FATAL: JWT_SECRET must be configured with at least 16 characters in production.");
   process.exit(1);
 }
+if (String(process.env.DB_ENV || "").trim().toLowerCase() === "production" && String(process.env.NODE_ENV || "").trim().toLowerCase() !== "production") {
+  console.error("FATAL: DB_ENV=production requires NODE_ENV=production.");
+  process.exit(1);
+}
 
 app.disable("x-powered-by");
-app.set("trust proxy", 1);
+app.set("trust proxy", resolveTrustProxySetting(process.env));
 
 // Core security headers & NoSQL operator sanitization
 app.use(securityHeaders);
@@ -89,6 +104,7 @@ app.use("/api/auth/register", authLimiter);
 // Production Health & Readiness endpoint
 app.get("/api/health", (req, res) => {
   const dbReady = mongoose.connection.readyState === 1;
+  const orderIndexes = getOrderIndexStatus();
   const statusCode = dbReady ? 200 : 503;
 
   return res.status(statusCode).json({
@@ -96,6 +112,7 @@ app.get("/api/health", (req, res) => {
     service: "v-mind-fashion-backend",
     environment: process.env.NODE_ENV || "development",
     database: dbReady ? "connected" : "disconnected",
+    orderIndexes: orderIndexes.status,
     uptimeSeconds: Math.round(process.uptime()),
     timestamp: new Date().toISOString()
   });
@@ -110,6 +127,8 @@ app.use("/api/coupons", couponRoutes);
 app.use("/api/config", configRoutes);
 app.use("/api/contact", contactRoutes);
 app.use("/api/admin", adminRoutes);
+app.use("/api/media", mediaRoutes);
+app.use("/api/shipping", shippingRoutes);
 
 // 404 handler
 app.use((req, res) => {
@@ -131,18 +150,52 @@ app.use((err, req, res, _next) => {
 const PORT = process.env.PORT || 5000;
 let serverInstance = null;
 
-async function startServer() {
+async function startServer({
+  env = process.env,
+  validateStartup = validateStartupEnvironment,
+  connect = connectDB,
+  ensureOrderIndexes = ensureOrderIndexesInitialized,
+  seedDatabase = ensureDatabaseSeeded,
+  orderModel = Order,
+  listen = null,
+  exitOnFailure = true,
+  exitFn = (code) => process.exit(code)
+} = {}) {
   try {
-    await connectDB();
-    await ensureDatabaseSeeded();
-    serverInstance = app.listen(PORT, () => {
-      console.log(`V-MIND FASHION Express API listening on http://localhost:${PORT} (${process.env.NODE_ENV || "development"})`);
+    validateStartup(env);
+    await connect();
+    await ensureOrderIndexes({
+      OrderModel: orderModel,
+      dbEnv: env?.DB_ENV || null
     });
+    await seedDatabase();
+    if (typeof listen === "function") {
+      serverInstance = await listen(PORT);
+    } else {
+      await new Promise((resolve, reject) => {
+        serverInstance = app.listen(PORT, () => {
+          console.log(
+            `V-MIND FASHION Express API listening on http://localhost:${PORT} (${env?.NODE_ENV || "development"})`
+          );
+          resolve();
+        });
+        if (serverInstance && typeof serverInstance.once === "function") {
+          serverInstance.once("error", reject);
+        }
+      });
+    }
+    return serverInstance;
   } catch (error) {
-    console.error("Failed to start backend server:", error.message);
-    process.exit(1);
+    console.error("Failed to start backend server:", sanitizeMongoErrorMessage(error?.message));
+    if (exitOnFailure) {
+      exitFn(1);
+      return null;
+    }
+    throw error;
   }
 }
+
+app.startServer = startServer;
 
 function gracefulShutdown(signal) {
   console.log(`${signal} received. Closing V-MIND backend cleanly...`);

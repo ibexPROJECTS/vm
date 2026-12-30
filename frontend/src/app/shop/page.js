@@ -5,10 +5,11 @@ import { useSearchParams } from "next/navigation";
 import { PRODUCTS, COLLECTIONS } from "@/data/products";
 import { useCart } from "@/context/CartContext";
 import ProductCard from "@/components/ProductCard";
+import { InlineLoader, SkeletonLoader } from "@/components/LoadingUI";
 import { ChevronDown, Search, X, SlidersHorizontal } from "lucide-react";
 
 function ShopContent() {
-  const { products: contextProducts } = useCart();
+  const { products: contextProducts, isLoadingProducts } = useCart();
   const catalog = contextProducts && contextProducts.length > 0 ? contextProducts : PRODUCTS;
   const searchParams = useSearchParams();
   const collectionParam = searchParams.get("collection");
@@ -277,7 +278,11 @@ function ShopContent() {
         </div>
 
         {/* Product Grid: 4-cols desktop, 3-cols tablet, 2-cols mobile */}
-        {filteredProducts.length === 0 ? (
+        {isLoadingProducts && filteredProducts.length === 0 ? (
+          <div className="pt-8">
+            <SkeletonLoader variant="cards" count={8} />
+          </div>
+        ) : filteredProducts.length === 0 ? (
           <div className="text-center py-24 space-y-4">
             <p className="text-base font-bold uppercase tracking-wider text-neutral-800">
               No products match the selected filters
@@ -290,10 +295,17 @@ function ShopContent() {
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6 lg:gap-8 pt-8">
-            {filteredProducts.map((product) => (
-              <ProductCard key={product.id} product={product} />
-            ))}
+          <div className="space-y-4 pt-6">
+            {isLoadingProducts && (
+              <div className="text-[11px] font-semibold text-neutral-500 flex justify-end">
+                <InlineLoader size={12} label="Syncing live inventory..." />
+              </div>
+            )}
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6 lg:gap-8">
+              {filteredProducts.map((product) => (
+                <ProductCard key={product.id} product={product} />
+              ))}
+            </div>
           </div>
         )}
       </div>
@@ -303,7 +315,13 @@ function ShopContent() {
 
 export default function ShopPage() {
   return (
-    <Suspense fallback={<div className="min-h-screen p-12 text-center text-xs uppercase font-bold text-neutral-500">Loading catalog...</div>}>
+    <Suspense
+      fallback={
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+          <SkeletonLoader variant="cards" count={8} />
+        </div>
+      }
+    >
       <ShopContent />
     </Suspense>
   );

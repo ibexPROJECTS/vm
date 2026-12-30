@@ -3,20 +3,25 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import Logo from "./Logo";
+import { useLoading } from "@/hooks/useAsyncAction";
+import { LoadingButton } from "./LoadingUI";
 import { Mail, Check, Instagram, Facebook, ShieldCheck } from "lucide-react";
 
 export default function Footer() {
   const [email, setEmail] = useState("");
   const [subscribed, setSubscribed] = useState(false);
+  const { isLoading, runWithLock } = useLoading();
 
-  const handleSubscribe = (e) => {
+  const handleSubscribe = async (e) => {
     e.preventDefault();
-    if (!email) return;
-    setSubscribed(true);
-    setTimeout(() => {
-      setEmail("");
-      setSubscribed(false);
-    }, 4000);
+    if (!email.trim()) return;
+    await runWithLock("newsletter", async () => {
+      setSubscribed(true);
+      setTimeout(() => {
+        setEmail("");
+        setSubscribed(false);
+      }, 4000);
+    });
   };
 
   return (
@@ -126,12 +131,14 @@ export default function Footer() {
                   onChange={(e) => setEmail(e.target.value)}
                   className="w-full px-3 py-2.5 bg-neutral-900 border border-neutral-700 text-xs text-white placeholder-neutral-500 rounded focus:outline-hidden focus:border-[#11716c]"
                 />
-                <button
+                <LoadingButton
                   type="submit"
+                  loading={isLoading("newsletter")}
+                  loadingText="Subscribing..."
                   className="w-full firvt-pill-btn bg-[#11716c] hover:bg-[#0c5652] text-white py-2.5 text-xs font-semibold"
                 >
                   Subscribe
-                </button>
+                </LoadingButton>
               </form>
             )}
           </div>

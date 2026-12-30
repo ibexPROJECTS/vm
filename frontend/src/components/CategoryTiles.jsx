@@ -4,6 +4,7 @@ import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 import { apiRequest } from "@/utils/api";
+import { optimizeMediaUrl } from "@/utils/media";
 import { DEFAULT_CATEGORY_SECTION } from "@/data/categories";
 
 export default function CategoryTiles() {
@@ -70,7 +71,7 @@ export default function CategoryTiles() {
             className="group relative aspect-4/5 overflow-hidden bg-neutral-900 block"
           >
             <img
-              src={cat.image || "/products/sku-01/image_1.jpg"}
+              src={optimizeMediaUrl(cat.image || "/products/sku-01/image_1.jpg", { width: 800 })}
               alt={cat.title}
               className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105 opacity-90"
             />

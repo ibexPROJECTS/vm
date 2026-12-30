@@ -1,6 +1,6 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from "react";
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { PRODUCTS, PROMOTIONS } from "@/data/products";
 import { apiRequest, getAuthToken } from "@/utils/api";
 
@@ -20,6 +20,10 @@ export function CartProvider({ children }) {
   const [shippingMethod, setShippingMethod] = useState("standard");
   const [toastMessage, setToastMessage] = useState("");
   const [isLoaded, setIsLoaded] = useState(false);
+  const [isLoadingProducts, setIsLoadingProducts] = useState(true);
+  const [wishlistPendingIds, setWishlistPendingIds] = useState({});
+  const wishlistLocksRef = useRef(new Set());
+  const couponLockRef = useRef(false);
 
   const showStoreToast = useCallback((msg) => {
     setToastMessage(msg);
@@ -29,6 +33,7 @@ export function CartProvider({ children }) {
   }, []);
 
   const refreshProducts = useCallback(async () => {
+    setIsLoadingProducts(true);
     try {
       const res = await apiRequest("/products");
       if (res?.success && Array.isArray(res.products) && res.products.length > 0) {
@@ -42,6 +47,8 @@ export function CartProvider({ children }) {
       }
     } catch {
       // Backend offline: fall back to localStorage or static defaults
+    } finally {
+      setIsLoadingProducts(false);
     }
 
     try {
@@ -127,26 +134,43 @@ export function CartProvider({ children }) {
 
   const toggleWishlist = useCallback(
     async (productId) => {
-      if (!productId) return;
+      if (!productId || wishlistLocksRef.current.has(productId)) return;
+      wishlistLocksRef.current.add(productId);
+      setWishlistPendingIds((prev) => ({ ...prev, [productId]: true }));
       const alreadySaved = wishlist.includes(productId);
-      setWishlist((prev) =>
-        alreadySaved ? prev.filter((id) => id !== productId) : [...prev, productId]
-      );
-      showStoreToast(alreadySaved ? "Removed from Saved Wishlist" : "Saved to Wishlist ♥");
 
-      const token = getAuthToken();
-      if (token) {
-        try {
+      try {
+        const token = getAuthToken();
+        if (token) {
           const res = await apiRequest("/auth/wishlist/toggle", {
             method: "POST",
             body: JSON.stringify({ productId })
           });
           if (res?.success && Array.isArray(res.wishlist)) {
             setWishlist(res.wishlist);
+            const nowSaved = res.wishlist.includes(productId);
+            showStoreToast(nowSaved ? "Saved to Wishlist ♥" : "Removed from Saved Wishlist");
+            return { success: true, saved: nowSaved };
           }
-        } catch {
-          // Keep optimistic local wishlist state
+          throw new Error(res?.message || "Failed to update wishlist.");
         }
+
+        setWishlist((prev) =>
+          alreadySaved ? prev.filter((id) => id !== productId) : [...prev, productId]
+        );
+        showStoreToast(alreadySaved ? "Removed from Saved Wishlist" : "Saved to Wishlist ♥");
+        return { success: true, saved: !alreadySaved };
+      } catch (err) {
+        showStoreToast(err?.message || "Could not update wishlist. Please retry.");
+        return { success: false, error: err?.message || "Could not update wishlist." };
+      } finally {
+        wishlistLocksRef.current.delete(productId);
+        setWishlistPendingIds((prev) => {
+          if (!prev[productId]) return prev;
+          const next = { ...prev };
+          delete next[productId];
+          return next;
+        });
       }
     },
     [wishlist, showStoreToast]
@@ -155,6 +179,11 @@ export function CartProvider({ children }) {
   const isWishlisted = useCallback(
     (productId) => wishlist.includes(productId),
     [wishlist]
+  );
+
+  const isWishlistLoading = useCallback(
+    (productId) => Boolean(wishlistPendingIds[productId]),
+    [wishlistPendingIds]
   );
 
   const addToCart = (product, size = "L", quantity = 1) => {
@@ -229,7 +258,8 @@ export function CartProvider({ children }) {
 
   const applyDiscount = async (code) => {
     const cleanCode = code.trim().toUpperCase();
-    if (!cleanCode) return false;
+    if (!cleanCode || couponLockRef.current) return false;
+    couponLockRef.current = true;
 
     try {
       const res = await apiRequest("/coupons/validate", {
@@ -276,6 +306,8 @@ export function CartProvider({ children }) {
       }
       setDiscountError("Invalid coupon code. Try 'VMIND10'");
       return false;
+    } finally {
+      couponLockRef.current = false;
     }
     return false;
   };
@@ -288,8 +320,8 @@ export function CartProvider({ children }) {
   };
 
   const wishlistProducts = useMemo(
-    () => products.filter((p) => wishlist.includes(p.id)),
-    [products, wishlist]
+    () => products.filter((p) => wishlist.includes(p.id) || Boolean(wishlistPendingIds[p.id])),
+    [products, wishlist, wishlistPendingIds]
   );
 
   const totalItems = cart.reduce((acc, item) => acc + item.quantity, 0);
@@ -305,6 +337,8 @@ export function CartProvider({ children }) {
     <CartContext.Provider
       value={{
         products,
+        isLoadingProducts,
+        isLoaded,
         refreshProducts,
         cart,
         wishlist,
@@ -312,6 +346,7 @@ export function CartProvider({ children }) {
         wishlistProducts,
         toggleWishlist,
         isWishlisted,
+        isWishlistLoading,
         addToCart,
         removeFromCart,
         updateQuantity,

@@ -1,6 +1,7 @@
 const express = require("express");
 const Coupon = require("../models/Coupon");
 const { protect, requireAdmin } = require("../middleware/auth");
+const { idempotencyGuard } = require("../middleware/idempotency");
 
 const router = express.Router();
 
@@ -19,6 +20,13 @@ router.post("/validate", async (req, res) => {
       return res.status(404).json({
         success: false,
         message: "Invalid coupon code. Try 'VMIND10'"
+      });
+    }
+
+    if (typeof coupon.maxUses === "number" && coupon.uses >= coupon.maxUses) {
+      return res.status(400).json({
+        success: false,
+        message: "This coupon has reached its maximum usage limit."
       });
     }
 
@@ -46,16 +54,34 @@ router.get("/", protect, requireAdmin, async (req, res) => {
 });
 
 // POST /api/coupons (Admin)
-router.post("/", protect, requireAdmin, async (req, res) => {
+router.post("/", protect, requireAdmin, idempotencyGuard({ scope: "coupon_create" }), async (req, res) => {
+  const cleanIdemKey = String(
+    req.headers["x-idempotency-key"] || req.body?.idempotencyKey || ""
+  ).trim();
   try {
-    const { code, discount, type = "percentage" } = req.body;
+    if (cleanIdemKey) {
+      const existingByIdem = await Coupon.findOne({ idempotencyKey: cleanIdemKey }).lean();
+      if (existingByIdem) {
+        return res.status(200).json({ success: true, idempotent: true, coupon: existingByIdem });
+      }
+    }
+
+    const { code, discount, type = "percentage", maxUses = null } = req.body;
     if (!code || !code.trim()) {
       return res.status(400).json({ success: false, message: "Coupon code is required." });
     }
 
+    const parsedMaxUses =
+      maxUses !== null && maxUses !== undefined && maxUses !== "" && Number.isFinite(Number(maxUses))
+        ? Math.max(1, Math.floor(Number(maxUses)))
+        : null;
+
     const cleanCode = code.trim().toUpperCase();
-    const existing = await Coupon.findOne({ code: cleanCode });
+    const existing = await Coupon.findOne({ code: cleanCode }).lean();
     if (existing) {
+      if (cleanIdemKey && existing.idempotencyKey === cleanIdemKey) {
+        return res.status(200).json({ success: true, idempotent: true, coupon: existing });
+      }
       return res.status(409).json({ success: false, message: "Coupon code already exists." });
     }
 
@@ -64,11 +90,19 @@ router.post("/", protect, requireAdmin, async (req, res) => {
       discount: Number(discount) || 10,
       type,
       uses: 0,
-      status: "Active"
+      maxUses: parsedMaxUses,
+      status: "Active",
+      ...(cleanIdemKey ? { idempotencyKey: cleanIdemKey } : {})
     });
 
     return res.status(201).json({ success: true, coupon: coupon.toObject() });
   } catch (error) {
+    if (error?.code === 11000 && cleanIdemKey) {
+      const existing = await Coupon.findOne({ idempotencyKey: cleanIdemKey }).lean();
+      if (existing) {
+        return res.status(200).json({ success: true, idempotent: true, coupon: existing });
+      }
+    }
     return res.status(500).json({ success: false, message: "Failed to create coupon." });
   }
 });

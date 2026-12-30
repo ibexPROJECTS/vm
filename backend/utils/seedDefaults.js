@@ -111,6 +111,12 @@ const DEFAULT_SIZE_GUIDE = {
 const DEFAULT_STORE_SETTINGS = {
   brandName: "V-MIND FASHION",
   warehouseAddress: "Jaipur, Rajasthan, India",
+  pickupLocation: "",
+  pickupPincode: "",
+  defaultParcelWeightKg: null,
+  defaultLengthCm: null,
+  defaultBreadthCm: null,
+  defaultHeightCm: null,
   supportLine: "",
   supportEmail: "",
   exchangeWindowDays: 4

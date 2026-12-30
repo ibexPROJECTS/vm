@@ -11,6 +11,8 @@ import {
   clearAuthSession
 } from "@/utils/api";
 import "./login.css";
+import { useLoading } from "@/hooks/useAsyncAction";
+import { LoadingButton, InlineLoader, PageLoader } from "@/components/LoadingUI";
 import {
   User,
   Mail,
@@ -44,6 +46,7 @@ export default function LoginPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [isHydrating, setIsHydrating] = useState(true);
   const [feedback, setFeedback] = useState(null);
+  const { isLoading: isAuthActionLoading, runWithLock: runAuthLock } = useLoading();
   const [cancellingOrderId, setCancellingOrderId] = useState("");
   const [addressForm, setAddressForm] = useState({
     label: "Home",
@@ -136,15 +139,6 @@ export default function LoginPage() {
     hydrateSession();
   }, []);
 
-  const handleQuickDemo = () => {
-    setLoginEmail("arjun.sharma@vmind.in");
-    setLoginPassword("VmindLuxury2026!");
-    setFeedback({
-      type: "info",
-      text: "Demo customer credentials filled in. Click 'Sign In to Account' to authenticate with JWT."
-    });
-  };
-
   const handleLoginSubmit = async (e) => {
     e.preventDefault();
     setFeedback(null);
@@ -158,43 +152,45 @@ export default function LoginPage() {
       return;
     }
 
-    setIsLoading(true);
-    try {
-      const res = await apiRequest("/auth/login", {
-        method: "POST",
-        body: JSON.stringify({
-          email: loginEmail.trim(),
-          password: loginPassword,
-          rememberMe
-        })
-      });
+    await runAuthLock("auth_login", async () => {
+      setIsLoading(true);
+      try {
+        const res = await apiRequest("/auth/login", {
+          method: "POST",
+          body: JSON.stringify({
+            email: loginEmail.trim(),
+            password: loginPassword,
+            rememberMe
+          })
+        });
 
-      if (res?.success && res.token && res.user) {
-        setAuthToken(res.token, rememberMe);
-        setUserSession(res.user, rememberMe);
-        window.dispatchEvent(new Event("vmind_auth_changed"));
-        setCurrentUser(res.user);
-        setProfileForm({
-          name: res.user.name || "",
-          phone: res.user.phone || ""
-        });
-        setFeedback({
-          type: "success",
-          text: `Welcome back, ${res.user.name}! Signed in securely with JWT.`
-        });
+        if (res?.success && res.token && res.user) {
+          setAuthToken(res.token, rememberMe);
+          setUserSession(res.user, rememberMe);
+          window.dispatchEvent(new Event("vmind_auth_changed"));
+          setCurrentUser(res.user);
+          setProfileForm({
+            name: res.user.name || "",
+            phone: res.user.phone || ""
+          });
+          setFeedback({
+            type: "success",
+            text: `Welcome back, ${res.user.name}! Signed in securely with JWT.`
+          });
+        }
+      } catch (err) {
+        if (err.status) {
+          setFeedback({ type: "error", text: err.message || "Invalid email or password." });
+        } else {
+          setFeedback({
+            type: "error",
+            text: "Cannot connect to backend server (http://localhost:5000). Start Express + MongoDB to sign in."
+          });
+        }
+      } finally {
+        setIsLoading(false);
       }
-    } catch (err) {
-      if (err.status) {
-        setFeedback({ type: "error", text: err.message || "Invalid email or password." });
-      } else {
-        setFeedback({
-          type: "error",
-          text: "Cannot connect to backend server (http://localhost:5000). Start Express + MongoDB to sign in."
-        });
-      }
-    } finally {
-      setIsLoading(false);
-    }
+    });
   };
 
   const handleRegisterSubmit = async (e) => {
@@ -226,68 +222,72 @@ export default function LoginPage() {
       return;
     }
 
-    setIsLoading(true);
-    try {
-      const res = await apiRequest("/auth/register", {
-        method: "POST",
-        body: JSON.stringify({
-          name: regName.trim(),
-          email: regEmail.trim(),
-          phone: regPhone.trim(),
-          password: regPassword
-        })
-      });
+    await runAuthLock("auth_register", async () => {
+      setIsLoading(true);
+      try {
+        const res = await apiRequest("/auth/register", {
+          method: "POST",
+          body: JSON.stringify({
+            name: regName.trim(),
+            email: regEmail.trim(),
+            phone: regPhone.trim(),
+            password: regPassword
+          })
+        });
 
-      if (res?.success && res.token && res.user) {
-        setAuthToken(res.token, true);
-        setUserSession(res.user, true);
-        window.dispatchEvent(new Event("vmind_auth_changed"));
-        setCurrentUser(res.user);
-        setProfileForm({
-          name: res.user.name || "",
-          phone: res.user.phone || ""
-        });
-        setFeedback({
-          type: "success",
-          text: `Account created! Your password was hashed with bcrypt and JWT session issued.`
-        });
+        if (res?.success && res.token && res.user) {
+          setAuthToken(res.token, true);
+          setUserSession(res.user, true);
+          window.dispatchEvent(new Event("vmind_auth_changed"));
+          setCurrentUser(res.user);
+          setProfileForm({
+            name: res.user.name || "",
+            phone: res.user.phone || ""
+          });
+          setFeedback({
+            type: "success",
+            text: `Account created! Your password was hashed with bcrypt and JWT session issued.`
+          });
+        }
+      } catch (err) {
+        if (err.status) {
+          setFeedback({ type: "error", text: err.message || "Failed to register account." });
+        } else {
+          setFeedback({
+            type: "error",
+            text: "Cannot connect to backend server (http://localhost:5000). Start Express + MongoDB to register."
+          });
+        }
+      } finally {
+        setIsLoading(false);
       }
-    } catch (err) {
-      if (err.status) {
-        setFeedback({ type: "error", text: err.message || "Failed to register account." });
-      } else {
-        setFeedback({
-          type: "error",
-          text: "Cannot connect to backend server (http://localhost:5000). Start Express + MongoDB to register."
-        });
-      }
-    } finally {
-      setIsLoading(false);
-    }
+    });
   };
 
   const handleUpdateProfile = async (e) => {
     e.preventDefault();
     setFeedback(null);
-    setIsSavingSecurity(true);
-    try {
-      const res = await apiRequest("/auth/profile", {
-        method: "PUT",
-        body: JSON.stringify({
-          name: profileForm.name,
-          phone: profileForm.phone
-        })
-      });
-      if (res?.success && res.user) {
-        setCurrentUser(res.user);
-        setUserSession(res.user, true);
-        setFeedback({ type: "success", text: "Profile details updated in MongoDB." });
+    await runAuthLock("auth_profile", async () => {
+      setIsSavingSecurity(true);
+      try {
+        const res = await apiRequest("/auth/profile", {
+          method: "PUT",
+          body: JSON.stringify({
+            name: profileForm.name,
+            phone: profileForm.phone
+          })
+        });
+        if (res?.success && res.user) {
+          setCurrentUser(res.user);
+          setUserSession(res.user, true);
+          setFeedback({ type: "success", text: "Profile details updated in MongoDB." });
+        }
+      } catch (err) {
+        setFeedback({ type: "error", text: err.message || "Failed to update profile." });
+      } finally {
+        setIsSavingSecurity(false);
       }
-    } catch (err) {
-      setFeedback({ type: "error", text: err.message || "Failed to update profile." });
-    } finally {
-      setIsSavingSecurity(false);
-    }
+    });
   };
 
   const handleChangePassword = async (e) => {
@@ -303,25 +303,27 @@ export default function LoginPage() {
       return;
     }
 
-    setIsSavingSecurity(true);
-    try {
-      const res = await apiRequest("/auth/password", {
-        method: "PUT",
-        body: JSON.stringify({
-          currentPassword: passwordForm.currentPassword,
-          newPassword: passwordForm.newPassword
-        })
-      });
-      if (res?.success) {
-        if (res.token) setAuthToken(res.token, true);
-        setPasswordForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
-        setFeedback({ type: "success", text: "Password verified with bcrypt and updated cleanly." });
+    await runAuthLock("auth_password", async () => {
+      setIsSavingSecurity(true);
+      try {
+        const res = await apiRequest("/auth/password", {
+          method: "PUT",
+          body: JSON.stringify({
+            currentPassword: passwordForm.currentPassword,
+            newPassword: passwordForm.newPassword
+          })
+        });
+        if (res?.success) {
+          if (res.token) setAuthToken(res.token, true);
+          setPasswordForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
+          setFeedback({ type: "success", text: "Password verified with bcrypt and updated cleanly." });
+        }
+      } catch (err) {
+        setFeedback({ type: "error", text: err.message || "Failed to update password." });
+      } finally {
+        setIsSavingSecurity(false);
       }
-    } catch (err) {
-      setFeedback({ type: "error", text: err.message || "Failed to update password." });
-    } finally {
-      setIsSavingSecurity(false);
-    }
+    });
   };
 
   const handleSignOut = () => {
@@ -332,90 +334,101 @@ export default function LoginPage() {
   };
 
   const handleCancelOrder = async (orderId) => {
-    setCancellingOrderId(orderId);
-    setFeedback(null);
-    try {
-      const res = await apiRequest(`/orders/${encodeURIComponent(orderId)}/cancel`, {
-        method: "PATCH",
-        body: JSON.stringify({ reason: "Cancelled from Member Portal" })
-      });
-      if (res?.success) {
-        const meRes = await apiRequest("/auth/me");
-        if (meRes?.success && meRes.user) {
-          setCurrentUser(meRes.user);
-          setUserSession(meRes.user, true);
+    await runAuthLock(`cancel_order:${orderId}`, async () => {
+      setCancellingOrderId(orderId);
+      setFeedback(null);
+      try {
+        const res = await apiRequest(`/orders/${encodeURIComponent(orderId)}/cancel`, {
+          method: "PATCH",
+          body: JSON.stringify({ reason: "Cancelled from Member Portal" })
+        });
+        if (res?.success) {
+          const meRes = await apiRequest("/auth/me");
+          if (meRes?.success && meRes.user) {
+            setCurrentUser(meRes.user);
+            setUserSession(meRes.user, true);
+          }
+          window.dispatchEvent(new Event("vmind_products_updated"));
+          setFeedback({ type: "info", text: `Order ${orderId} cancelled and inventory restored.` });
         }
-        window.dispatchEvent(new Event("vmind_products_updated"));
-        setFeedback({ type: "info", text: `Order ${orderId} cancelled and inventory restored.` });
+      } catch (err) {
+        setFeedback({ type: "error", text: err.message || "Failed to cancel order." });
+      } finally {
+        setCancellingOrderId("");
       }
-    } catch (err) {
-      setFeedback({ type: "error", text: err.message || "Failed to cancel order." });
-    } finally {
-      setCancellingOrderId("");
-    }
+    });
   };
 
   const handleSaveAddress = async (e) => {
     e.preventDefault();
-    setIsSavingAddress(true);
-    setFeedback(null);
-    try {
-      const res = await apiRequest("/auth/addresses", {
-        method: "POST",
-        body: JSON.stringify(addressForm)
-      });
-      if (res?.success) {
-        const updatedUser = { ...currentUser, addresses: res.addresses };
-        setCurrentUser(updatedUser);
-        setUserSession(updatedUser, true);
-        setAddressForm({
-          label: "Home",
-          firstName: "",
-          lastName: "",
-          phone: "",
-          address: "",
-          apartment: "",
-          city: "",
-          state: "Rajasthan",
-          pincode: ""
+    await runAuthLock("addr_save", async () => {
+      setIsSavingAddress(true);
+      setFeedback(null);
+      try {
+        const res = await apiRequest("/auth/addresses", {
+          method: "POST",
+          body: JSON.stringify(addressForm)
         });
-        setFeedback({ type: "success", text: "Shipping address saved to your account." });
+        if (res?.success) {
+          const updatedUser = { ...currentUser, addresses: res.addresses };
+          setCurrentUser(updatedUser);
+          setUserSession(updatedUser, true);
+          setAddressForm({
+            label: "Home",
+            firstName: "",
+            lastName: "",
+            phone: "",
+            address: "",
+            apartment: "",
+            city: "",
+            state: "Rajasthan",
+            pincode: ""
+          });
+          setFeedback({ type: "success", text: "Shipping address saved to your account." });
+        }
+      } catch (err) {
+        setFeedback({ type: "error", text: err.message || "Failed to save address." });
+      } finally {
+        setIsSavingAddress(false);
       }
-    } catch (err) {
-      setFeedback({ type: "error", text: err.message || "Failed to save address." });
-    } finally {
-      setIsSavingAddress(false);
-    }
+    });
   };
 
   const handleDeleteAddress = async (addressId) => {
-    try {
-      const res = await apiRequest(`/auth/addresses/${encodeURIComponent(addressId)}`, {
-        method: "DELETE"
-      });
-      if (res?.success) {
-        const updatedUser = { ...currentUser, addresses: res.addresses };
-        setCurrentUser(updatedUser);
-        setUserSession(updatedUser, true);
+    await runAuthLock(`addr_del:${addressId}`, async () => {
+      setFeedback(null);
+      try {
+        const res = await apiRequest(`/auth/addresses/${encodeURIComponent(addressId)}`, {
+          method: "DELETE"
+        });
+        if (res?.success) {
+          const updatedUser = { ...currentUser, addresses: res.addresses };
+          setCurrentUser(updatedUser);
+          setUserSession(updatedUser, true);
+          setFeedback({ type: "info", text: "Shipping address removed." });
+        }
+      } catch (err) {
+        setFeedback({ type: "error", text: err.message || "Failed to delete address." });
       }
-    } catch {
-      // ignore
-    }
+    });
   };
 
   const handleSetDefaultAddress = async (addressId) => {
-    try {
-      const res = await apiRequest(`/auth/addresses/${encodeURIComponent(addressId)}/default`, {
-        method: "PATCH"
-      });
-      if (res?.success) {
-        const updatedUser = { ...currentUser, addresses: res.addresses };
-        setCurrentUser(updatedUser);
-        setUserSession(updatedUser, true);
+    await runAuthLock(`addr_def:${addressId}`, async () => {
+      setFeedback(null);
+      try {
+        const res = await apiRequest(`/auth/addresses/${encodeURIComponent(addressId)}/default`, {
+          method: "PATCH"
+        });
+        if (res?.success) {
+          const updatedUser = { ...currentUser, addresses: res.addresses };
+          setCurrentUser(updatedUser);
+          setUserSession(updatedUser, true);
+        }
+      } catch (err) {
+        setFeedback({ type: "error", text: err.message || "Failed to update default address." });
       }
-    } catch {
-      // ignore
-    }
+    });
   };
 
   return (
@@ -459,11 +472,7 @@ export default function LoginPage() {
         )}
 
         {isHydrating ? (
-          <div className="login-card" style={{ maxWidth: "460px", margin: "0 auto", textAlign: "center" }}>
-            <p style={{ fontSize: "12px", fontWeight: 700, textTransform: "uppercase", color: "#737373", margin: 0 }}>
-              Verifying session token...
-            </p>
-          </div>
+          <PageLoader label="Verifying your V-MIND session..." />
         ) : currentUser ? (
           /* LOGGED-IN MEMBER DASHBOARD */
           <div className="member-shell">
@@ -550,7 +559,7 @@ export default function LoginPage() {
                     currentUser.recentOrders.map((ord) => (
                       <div key={ord.id} className="member-order-card">
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "12px", flexWrap: "wrap", gap: "8px" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                             <span style={{ fontFamily: "monospace", fontWeight: 800, color: "#171717" }}>
                               {ord.id}
                             </span>
@@ -567,6 +576,21 @@ export default function LoginPage() {
                                 }}
                               >
                                 {ord.payment || "Prepaid"} &bull; {ord.paymentStatus}
+                              </span>
+                            )}
+                            {ord.shipmentStatus && ord.shipmentStatus !== "Not Created" && (
+                              <span
+                                style={{
+                                  fontSize: "10px",
+                                  fontWeight: 700,
+                                  textTransform: "uppercase",
+                                  padding: "2px 8px",
+                                  borderRadius: "9999px",
+                                  background: "rgba(59,130,246,0.12)",
+                                  color: "#1d4ed8"
+                                }}
+                              >
+                                {ord.shipmentStatus}{ord.awb ? ` (${ord.awb})` : ""}
                               </span>
                             )}
                           </div>
@@ -601,10 +625,13 @@ export default function LoginPage() {
                             >
                               Track &rarr;
                             </Link>
-                            {ord.rawStatus === "Processing" && (
-                              <button
+                            {ord.rawStatus === "Processing" &&
+                              !["In Transit", "Out for Delivery", "Delivered"].includes(ord.shipmentStatus) && (
+                              <LoadingButton
                                 type="button"
-                                disabled={cancellingOrderId === ord.id}
+                                loading={cancellingOrderId === ord.id || isAuthActionLoading(`cancel_order:${ord.id}`)}
+                                loadingText="Cancelling..."
+                                spinnerSize={11}
                                 onClick={() => handleCancelOrder(ord.id)}
                                 style={{
                                   background: "none",
@@ -614,12 +641,11 @@ export default function LoginPage() {
                                   padding: "2px 10px",
                                   fontSize: "10px",
                                   fontWeight: 700,
-                                  textTransform: "uppercase",
-                                  cursor: "pointer"
+                                  textTransform: "uppercase"
                                 }}
                               >
-                                {cancellingOrderId === ord.id ? "Cancelling..." : "Cancel Order"}
-                              </button>
+                                Cancel Order
+                              </LoadingButton>
                             )}
                           </div>
                         </div>
@@ -649,19 +675,21 @@ export default function LoginPage() {
                               {!addr.isDefault && (
                                 <button
                                   type="button"
+                                  disabled={isAuthActionLoading(`addr_def:${addr._id}`) || isAuthActionLoading(`addr_del:${addr._id}`)}
                                   onClick={() => handleSetDefaultAddress(addr._id)}
                                   style={{ background: "none", border: "none", color: "#11716c", fontSize: "10px", fontWeight: 700, textTransform: "uppercase", cursor: "pointer" }}
                                 >
-                                  Make Default
+                                  {isAuthActionLoading(`addr_def:${addr._id}`) ? <InlineLoader size={12} label="Setting..." /> : "Make Default"}
                                 </button>
                               )}
                               <button
                                 type="button"
+                                disabled={isAuthActionLoading(`addr_del:${addr._id}`) || isAuthActionLoading(`addr_def:${addr._id}`)}
                                 onClick={() => handleDeleteAddress(addr._id)}
                                 style={{ background: "none", border: "none", color: "#dc2626", cursor: "pointer", padding: "2px" }}
                                 title="Delete address"
                               >
-                                <Trash2 style={{ width: "14px", height: "14px" }} />
+                                {isAuthActionLoading(`addr_del:${addr._id}`) ? <InlineLoader size={13} /> : <Trash2 style={{ width: "14px", height: "14px" }} />}
                               </button>
                             </div>
                           </div>
@@ -755,10 +783,15 @@ export default function LoginPage() {
                         style={{ paddingLeft: "12px" }}
                       />
                     </div>
-                    <button type="submit" disabled={isSavingAddress} className="login-submit-btn">
+                    <LoadingButton
+                      type="submit"
+                      loading={isSavingAddress || isAuthActionLoading("addr_save")}
+                      loadingText="Saving Address..."
+                      className="login-submit-btn"
+                    >
                       <Plus style={{ width: "15px", height: "15px" }} />
-                      <span>{isSavingAddress ? "Saving..." : "Save Shipping Address"}</span>
-                    </button>
+                      <span>Save Shipping Address</span>
+                    </LoadingButton>
                   </form>
                 </div>
               ) : (
@@ -797,9 +830,14 @@ export default function LoginPage() {
                         />
                       </div>
                     </div>
-                    <button type="submit" disabled={isSavingSecurity} className="login-submit-btn">
+                    <LoadingButton
+                      type="submit"
+                      loading={isAuthActionLoading("auth_profile")}
+                      loadingText="Saving Profile..."
+                      className="login-submit-btn"
+                    >
                       <span>Save Profile</span>
-                    </button>
+                    </LoadingButton>
                   </form>
 
                   {/* Change Password */}
@@ -861,9 +899,14 @@ export default function LoginPage() {
                         />
                       </div>
                     </div>
-                    <button type="submit" disabled={isSavingSecurity} className="login-submit-btn">
+                    <LoadingButton
+                      type="submit"
+                      loading={isAuthActionLoading("auth_password")}
+                      loadingText="Updating Password..."
+                      className="login-submit-btn"
+                    >
                       <span>Update Password</span>
-                    </button>
+                    </LoadingButton>
                   </form>
                 </div>
               )}
@@ -1001,31 +1044,17 @@ export default function LoginPage() {
                       />
                       <span>Keep me signed in (30 days)</span>
                     </label>
-
-                    <button
-                      type="button"
-                      onClick={handleQuickDemo}
-                      className="login-demo-btn"
-                    >
-                      <Sparkles style={{ width: "13px", height: "13px" }} />
-                      <span>Demo Fill</span>
-                    </button>
                   </div>
 
-                  <button
+                  <LoadingButton
                     type="submit"
-                    disabled={isLoading}
+                    loading={isLoading || isAuthActionLoading("auth_login")}
+                    loadingText="Verifying Credentials..."
                     className="login-submit-btn"
                   >
-                    {isLoading ? (
-                      <span>Verifying Credentials...</span>
-                    ) : (
-                      <>
-                        <span>Sign In to Account</span>
-                        <ArrowRight style={{ width: "16px", height: "16px" }} />
-                      </>
-                    )}
-                  </button>
+                    <span>Sign In to Account</span>
+                    <ArrowRight style={{ width: "16px", height: "16px" }} />
+                  </LoadingButton>
                 </form>
               )}
 
@@ -1188,20 +1217,15 @@ export default function LoginPage() {
                     </span>
                   </label>
 
-                  <button
+                  <LoadingButton
                     type="submit"
-                    disabled={isLoading}
+                    loading={isLoading || isAuthActionLoading("auth_register")}
+                    loadingText="Creating Account..."
                     className="login-submit-btn"
                   >
-                    {isLoading ? (
-                      <span>Creating Account...</span>
-                    ) : (
-                      <>
-                        <span>Create V-Mind Account</span>
-                        <ArrowRight style={{ width: "16px", height: "16px" }} />
-                      </>
-                    )}
-                  </button>
+                    <span>Create V-Mind Account</span>
+                    <ArrowRight style={{ width: "16px", height: "16px" }} />
+                  </LoadingButton>
                 </form>
               )}
 

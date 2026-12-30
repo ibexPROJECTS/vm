@@ -1,5 +1,6 @@
 require("dotenv").config();
 const connectDB = require("./config/db");
+const { isProductionRuntime } = connectDB;
 const User = require("./models/User");
 const Product = require("./models/Product");
 const Order = require("./models/Order");
@@ -19,15 +20,27 @@ const {
 } = require("./utils/seedDefaults");
 
 async function ensureDatabaseSeeded({ force = false } = {}) {
+  if (String(process.env.DISABLE_SEED || "").trim().toLowerCase() === "true") {
+    return { skipped: true };
+  }
+
+  const isProd = isProductionRuntime(process.env);
+
   // 1. Seed Users (Admin + Demo VIP Customer)
   const adminEmail = "admin@vmind.in";
   const existingAdmin = await User.findOne({ email: adminEmail });
   if (!existingAdmin) {
+    const envAdminPwd = String(process.env.ADMIN_SEED_PASSWORD || "").trim();
+    if (isProd && envAdminPwd.length < 12) {
+      throw new Error(
+        "Production admin seed requires explicit ADMIN_SEED_PASSWORD (>= 12 chars); hardcoded fallback password is disabled in production."
+      );
+    }
     await User.create({
       name: "V-Mind Store Admin",
       email: adminEmail,
       phone: "",
-      password: process.env.ADMIN_SEED_PASSWORD || "VmindAdmin2026!",
+      password: envAdminPwd || "VmindAdmin2026!",
       role: "admin",
       memberTier: "STORE ADMIN",
       joinedDate: "November 2026"
@@ -37,30 +50,34 @@ async function ensureDatabaseSeeded({ force = false } = {}) {
   const demoEmail = "arjun.sharma@vmind.in";
   const existingDemo = await User.findOne({ email: demoEmail });
   if (!existingDemo) {
-    await User.create({
-      name: "Arjun Sharma",
-      email: demoEmail,
-      phone: "+91 98290 12345",
-      password: process.env.DEMO_SEED_PASSWORD || "VmindLuxury2026!",
-      role: "customer",
-      memberTier: "ARCHIVE VIP",
-      joinedDate: "November 2026",
-      wishlist: ["sku-01", "sku-03"],
-      addresses: [
-        {
-          label: "Studio Loft",
-          firstName: "Arjun",
-          lastName: "Sharma",
-          phone: "+91 98290 12345",
-          address: "B-42, Vaishali Nagar, Near Amrapali Circle",
-          apartment: "Floor 3",
-          city: "Jaipur",
-          state: "Rajasthan",
-          pincode: "302021",
-          isDefault: true
-        }
-      ]
-    });
+    const envDemoPwd = String(process.env.DEMO_SEED_PASSWORD || "").trim();
+    // Never seed a predictable hardcoded demo customer password in production
+    if (!isProd || envDemoPwd.length >= 12) {
+      await User.create({
+        name: "Arjun Sharma",
+        email: demoEmail,
+        phone: "+91 98290 12345",
+        password: envDemoPwd || "VmindLuxury2026!",
+        role: "customer",
+        memberTier: "ARCHIVE VIP",
+        joinedDate: "November 2026",
+        wishlist: ["sku-01", "sku-03"],
+        addresses: [
+          {
+            label: "Studio Loft",
+            firstName: "Arjun",
+            lastName: "Sharma",
+            phone: "+91 98290 12345",
+            address: "B-42, Vaishali Nagar, Near Amrapali Circle",
+            apartment: "Floor 3",
+            city: "Jaipur",
+            state: "Rajasthan",
+            pincode: "302021",
+            isDefault: true
+          }
+        ]
+      });
+    }
   }
 
   // 2. Seed Products

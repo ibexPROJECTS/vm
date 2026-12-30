@@ -7,7 +7,10 @@ const getJwtSecret = () => {
   if (process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 16) {
     return process.env.JWT_SECRET.trim();
   }
-  if (process.env.NODE_ENV === "production") {
+  const isProd =
+    String(process.env.NODE_ENV || "").trim().toLowerCase() === "production" ||
+    String(process.env.DB_ENV || "").trim().toLowerCase() === "production";
+  if (isProd) {
     throw new Error("FATAL: JWT_SECRET environment variable must be set (min 16 chars) in production.");
   }
   return process.env.JWT_SECRET || DEV_FALLBACK_JWT_SECRET;
@@ -78,6 +81,7 @@ function requireAdmin(req, res, next) {
 }
 
 module.exports = {
+  getJwtSecret,
   signToken,
   protect,
   optionalAuth,

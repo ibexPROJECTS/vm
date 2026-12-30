@@ -9,7 +9,9 @@ import { formatPrice } from "@/utils/currency";
 import { apiRequest, getUserSession } from "@/utils/api";
 import { useCart } from "@/context/CartContext";
 import ProductCard from "@/components/ProductCard";
-import { getVideoUrl } from "@/utils/media";
+import { getVideoUrl, optimizeMediaUrl } from "@/utils/media";
+import { useLoading } from "@/hooks/useAsyncAction";
+import { LoadingButton, InlineLoader, SkeletonLoader } from "@/components/LoadingUI";
 import {
   Truck,
   RotateCcw,
@@ -42,7 +44,7 @@ export default function ProductDetailPage({ params }) {
 
 function ProductDetailClient({ product, catalog }) {
   const router = useRouter();
-  const { addToCart, isWishlisted, toggleWishlist, refreshProducts } = useCart();
+  const { addToCart, isWishlisted, isWishlistLoading, toggleWishlist, refreshProducts } = useCart();
 
   const [selectedImage, setSelectedImage] = useState(product.primaryImage);
   const [isVideoView, setIsVideoView] = useState(false);
@@ -70,8 +72,11 @@ function ProductDetailClient({ product, catalog }) {
     comment: "",
     sizePurchased: product.sizes[0] || "L"
   });
-  const [isSubmittingReview, setIsSubmittingReview] = useState(false);
+  const [isLoadingReviews, setIsLoadingReviews] = useState(true);
+  const { isLoading: isActionLoading, runWithLock } = useLoading();
+  const isSubmittingReview = isActionLoading("submit_review");
   const [reviewNotice, setReviewNotice] = useState("");
+  const [reviewError, setReviewError] = useState("");
 
   const savedWishlist = isWishlisted(product.id);
   const availableStock = typeof product.stock === "number" ? product.stock : 15;
@@ -90,6 +95,7 @@ function ProductDetailClient({ product, catalog }) {
 
   useEffect(() => {
     const fetchReviews = async () => {
+      setIsLoadingReviews(true);
       try {
         const res = await apiRequest(`/products/${encodeURIComponent(product.id)}/reviews`);
         if (res?.success) {
@@ -103,6 +109,8 @@ function ProductDetailClient({ product, catalog }) {
         }
       } catch {
         // Fallback to localStorage reviews if backend offline
+      } finally {
+        setIsLoadingReviews(false);
       }
       try {
         const localSaved = localStorage.getItem(`vmind_reviews_${product.id}`);
@@ -142,68 +150,40 @@ function ProductDetailClient({ product, catalog }) {
   const handleSubmitReview = async (e) => {
     e.preventDefault();
     if (!reviewForm.author.trim() || !reviewForm.comment.trim()) return;
-    setIsSubmittingReview(true);
-    setReviewNotice("");
 
-    try {
-      const res = await apiRequest(`/products/${encodeURIComponent(product.id)}/reviews`, {
-        method: "POST",
-        body: JSON.stringify(reviewForm)
-      });
-      if (res?.success && res.review) {
-        const nextList = [res.review, ...reviews];
-        setReviews(nextList);
-        const bd = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
-        nextList.forEach((r) => {
-          bd[Math.min(5, Math.max(1, Math.round(r.rating)))] += 1;
-        });
-        setRatingSummary({
-          averageRating: res.averageRating || ratingSummary.averageRating,
-          count: res.reviewsCount || nextList.length,
-          breakdown: bd
-        });
-        setReviewForm((prev) => ({ ...prev, title: "", comment: "", rating: 5 }));
-        setShowReviewForm(false);
-        setReviewNotice("Thank you! Your review has been published.");
-        refreshProducts();
-        return;
-      }
-    } catch {
-      const nextIndex = reviews.length + 1;
-      const fallbackReview = {
-        _id: `local-${product.id}-${nextIndex}`,
-        productId: product.id,
-        author: reviewForm.author.trim(),
-        rating: reviewForm.rating,
-        title: reviewForm.title.trim(),
-        comment: reviewForm.comment.trim(),
-        sizePurchased: reviewForm.sizePurchased,
-        verifiedPurchase: false,
-        createdAt: new Date().toISOString()
-      };
-      const nextList = [fallbackReview, ...reviews];
-      setReviews(nextList);
+    await runWithLock("submit_review", async () => {
+      setReviewNotice("");
+      setReviewError("");
       try {
-        localStorage.setItem(`vmind_reviews_${product.id}`, JSON.stringify(nextList));
-      } catch {
-        // ignore
+        const res = await apiRequest(`/products/${encodeURIComponent(product.id)}/reviews`, {
+          method: "POST",
+          body: JSON.stringify(reviewForm)
+        });
+        if (res?.success && res.review) {
+          const nextList = [res.review, ...reviews];
+          setReviews(nextList);
+          const bd = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
+          nextList.forEach((r) => {
+            bd[Math.min(5, Math.max(1, Math.round(r.rating)))] += 1;
+          });
+          setRatingSummary({
+            averageRating: res.averageRating || ratingSummary.averageRating,
+            count: res.reviewsCount || nextList.length,
+            breakdown: bd
+          });
+          setReviewForm((prev) => ({ ...prev, title: "", comment: "", rating: 5 }));
+          setShowReviewForm(false);
+          setReviewNotice("Thank you! Your review has been published.");
+          refreshProducts();
+          return;
+        }
+        setReviewError(res?.message || "Unable to publish your review right now. Please retry.");
+      } catch (err) {
+        setReviewError(
+          err?.message || "Could not connect to server to save your review. Your text has been preserved."
+        );
       }
-      const sum = nextList.reduce((a, b) => a + b.rating, 0);
-      const bd = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
-      nextList.forEach((r) => {
-        bd[Math.min(5, Math.max(1, r.rating))] += 1;
-      });
-      setRatingSummary({
-        averageRating: Number((sum / nextList.length).toFixed(1)),
-        count: nextList.length,
-        breakdown: bd
-      });
-      setReviewForm((prev) => ({ ...prev, title: "", comment: "", rating: 5 }));
-      setShowReviewForm(false);
-      setReviewNotice("Thank you! Your review has been saved.");
-    } finally {
-      setIsSubmittingReview(false);
-    }
+    });
   };
 
   useEffect(() => {
@@ -299,7 +279,7 @@ function ProductDetailClient({ product, catalog }) {
                       : "border-transparent hover:border-neutral-300 opacity-70 hover:opacity-100"
                   }`}
                 >
-                  <img src={imgUrl} alt={`Thumbnail ${idx + 1}`} className="w-full h-full object-cover" />
+                  <img src={optimizeMediaUrl(imgUrl, { width: 240 })} alt={`Thumbnail ${idx + 1}`} className="w-full h-full object-cover" />
                 </button>
               ))}
 
@@ -322,7 +302,7 @@ function ProductDetailClient({ product, catalog }) {
               {isVideoView && product.video ? (
                 <video
                   src={getVideoUrl(product.video)}
-                  poster={product.primaryImage}
+                  poster={optimizeMediaUrl(product.primaryImage, { width: 1000 })}
                   autoPlay
                   controls
                   loop
@@ -331,7 +311,7 @@ function ProductDetailClient({ product, catalog }) {
                 />
               ) : (
                 <img
-                  src={selectedImage}
+                  src={optimizeMediaUrl(selectedImage, { width: 1200 })}
                   alt={product.name}
                   className="w-full h-full object-cover select-none"
                 />
@@ -365,6 +345,8 @@ function ProductDetailClient({ product, catalog }) {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={isWishlistLoading(product.id)}
+                    aria-busy={isWishlistLoading(product.id)}
                     onClick={() => toggleWishlist(product.id)}
                     aria-label={savedWishlist ? "Remove from wishlist" : "Save to wishlist"}
                     style={{
@@ -378,11 +360,18 @@ function ProductDetailClient({ product, catalog }) {
                       color: savedWishlist ? "#dc2626" : "#525252",
                       fontSize: "11px",
                       fontWeight: "700",
-                      cursor: "pointer"
+                      cursor: isWishlistLoading(product.id) ? "wait" : "pointer",
+                      opacity: isWishlistLoading(product.id) ? 0.78 : 1
                     }}
                   >
-                    <Heart className="w-3.5 h-3.5" fill={savedWishlist ? "currentColor" : "none"} />
-                    <span>{savedWishlist ? "Saved" : "Save"}</span>
+                    {isWishlistLoading(product.id) ? (
+                      <InlineLoader size={12} label={savedWishlist ? "Removing..." : "Saving..."} />
+                    ) : (
+                      <>
+                        <Heart className="w-3.5 h-3.5" fill={savedWishlist ? "currentColor" : "none"} />
+                        <span>{savedWishlist ? "Saved" : "Save"}</span>
+                      </>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -662,6 +651,12 @@ function ProductDetailClient({ product, catalog }) {
             </div>
           )}
 
+          {reviewError && (
+            <div role="alert" className="mb-6 p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800">
+              {reviewError}
+            </div>
+          )}
+
           <div className="ec-reviews-layout">
             {/* Left Rating Summary Card */}
             <div className="ec-rating-summary">
@@ -794,17 +789,22 @@ function ProductDetailClient({ product, catalog }) {
                     />
                   </div>
 
-                  <button
+                  <LoadingButton
                     type="submit"
-                    disabled={isSubmittingReview}
+                    loading={isSubmittingReview}
+                    loadingText="Publishing Review..."
                     className="firvt-pill-btn bg-[#11716c] hover:bg-[#0c5652] text-white px-6 py-2.5 text-xs font-bold self-start cursor-pointer"
                   >
-                    {isSubmittingReview ? "Publishing..." : "Submit Review"}
-                  </button>
+                    Submit Review
+                  </LoadingButton>
                 </form>
               )}
 
-              {reviews.length === 0 ? (
+              {isLoadingReviews && reviews.length === 0 ? (
+                <div className="p-6 border border-neutral-200 rounded-lg">
+                  <SkeletonLoader variant="lines" rows={3} />
+                </div>
+              ) : reviews.length === 0 ? (
                 <div className="p-8 border border-neutral-200 rounded-lg text-center space-y-2">
                   <p className="text-xs font-bold uppercase text-neutral-800">
                     No customer reviews yet for this piece

@@ -1,6 +1,12 @@
 const express = require("express");
 const StoreConfig = require("../models/StoreConfig");
+const Product = require("../models/Product");
 const { protect, requireAdmin } = require("../middleware/auth");
+const {
+  validateCloudinaryAssetMetadata,
+  isOwnedCloudinaryPublicId,
+  safeDestroyCloudinaryAsset
+} = require("../config/cloudinary");
 const {
   DEFAULT_HERO_BANNER,
   DEFAULT_CAMPAIGN_BANNER,
@@ -56,6 +62,65 @@ router.get("/:key", async (req, res) => {
   }
 });
 
+function extractConfigCloudinaryAssets(data) {
+  const assets = [];
+  if (!data || typeof data !== "object") return assets;
+
+  if (isOwnedCloudinaryPublicId(data.imagePublicId)) {
+    assets.push({ publicId: data.imagePublicId, resourceType: "image" });
+  }
+  if (isOwnedCloudinaryPublicId(data.posterPublicId)) {
+    assets.push({ publicId: data.posterPublicId, resourceType: "image" });
+  }
+  if (isOwnedCloudinaryPublicId(data.videoPublicId)) {
+    assets.push({ publicId: data.videoPublicId, resourceType: "video" });
+  }
+  if (Array.isArray(data.tiles)) {
+    for (const tile of data.tiles) {
+      if (tile && isOwnedCloudinaryPublicId(tile.imagePublicId)) {
+        assets.push({ publicId: tile.imagePublicId, resourceType: "image" });
+      }
+    }
+  }
+  return assets;
+}
+
+function validateConfigMedia(payload) {
+  if (!payload || typeof payload !== "object") return;
+  if (payload.posterImage !== undefined || payload.posterPublicId !== undefined) {
+    validateCloudinaryAssetMetadata({
+      url: payload.posterImage || "",
+      publicId: payload.posterPublicId || "",
+      resourceType: "image"
+    });
+  }
+  if (payload.videoUrl !== undefined || payload.videoPublicId !== undefined) {
+    validateCloudinaryAssetMetadata({
+      url: payload.videoUrl || "",
+      publicId: payload.videoPublicId || "",
+      resourceType: "video"
+    });
+  }
+  if (payload.image !== undefined || payload.imagePublicId !== undefined) {
+    validateCloudinaryAssetMetadata({
+      url: payload.image || "",
+      publicId: payload.imagePublicId || "",
+      resourceType: "image"
+    });
+  }
+  if (Array.isArray(payload.tiles)) {
+    for (const tile of payload.tiles) {
+      if (tile && (tile.image !== undefined || tile.imagePublicId !== undefined)) {
+        validateCloudinaryAssetMetadata({
+          url: tile.image || "",
+          publicId: tile.imagePublicId || "",
+          resourceType: "image"
+        });
+      }
+    }
+  }
+}
+
 // PUT /api/config/:key (Admin)
 router.put("/:key", protect, requireAdmin, async (req, res) => {
   try {
@@ -65,11 +130,29 @@ router.put("/:key", protect, requireAdmin, async (req, res) => {
     }
 
     const payload = req.body.data !== undefined ? req.body.data : req.body;
+    validateConfigMedia(payload);
+
+    const existingDoc = await StoreConfig.findOne({ key }).lean();
     const updated = await StoreConfig.findOneAndUpdate(
       { key },
       { key, data: payload, updatedBy: req.user.email },
       { new: true, upsert: true }
     ).lean();
+
+    if (existingDoc?.data) {
+      const oldAssets = extractConfigCloudinaryAssets(existingDoc.data);
+      const nextIds = new Set(extractConfigCloudinaryAssets(updated.data).map((a) => a.publicId));
+      for (const asset of oldAssets) {
+        if (!nextIds.has(asset.publicId)) {
+          await safeDestroyCloudinaryAsset(asset.publicId, {
+            resourceType: asset.resourceType,
+            ProductModel: Product,
+            StoreConfigModel: StoreConfig,
+            excludeConfigKey: key
+          });
+        }
+      }
+    }
 
     return res.json({
       success: true,
@@ -77,7 +160,10 @@ router.put("/:key", protect, requireAdmin, async (req, res) => {
       data: updated.data
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: "Failed to save config section." });
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.statusCode ? error.message : "Failed to save config section."
+    });
   }
 });
 
