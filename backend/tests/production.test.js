@@ -12328,3 +12328,216 @@ test("36. Phase 5.17: GET /api/auth/me recent orders preserve terminal Delivered
     await new Promise((r) => server.close(r));
   }
 });
+
+test("37. Production hardening: exact vmind_fashion DB guard, DISABLE_SEED=true startup, no prod demo seed, and bootstrap-admin", async () => {
+  const { validateStartupEnvironment } = require("../config/db");
+  const { bootstrapProductionAdmin, hasCliPasswordArgument } = require("../scripts/bootstrap-admin");
+  const { ensureDatabaseSeeded } = require("../seed");
+  const User = require("../models/User");
+  const Product = require("../models/Product");
+  const Coupon = require("../models/Coupon");
+  const Order = require("../models/Order");
+  const Review = require("../models/Review");
+  const StoreConfig = require("../models/StoreConfig");
+
+  // 1. resolveMongoConfig exact vmind_fashion enforcement in production
+  const validProd = resolveMongoConfig({
+    DB_ENV: "production",
+    MONGO_URI: "mongodb+srv://u:p@cluster.example.net/vmind_fashion?retryWrites=true"
+  });
+  assert.equal(validProd.configuredDbName, "vmind_fashion");
+
+  for (const badUri of [
+    "mongodb+srv://u:p@cluster.example.net/?retryWrites=true",
+    "mongodb+srv://u:p@cluster.example.net/vmind_fashion_prod?retryWrites=true",
+    "mongodb+srv://u:p@cluster.example.net/vmind_fashion_staging?retryWrites=true",
+    "mongodb+srv://u:p@cluster.example.net/boss_mobile?retryWrites=true"
+  ]) {
+    assert.throws(
+      () => resolveMongoConfig({ DB_ENV: "production", MONGO_URI: badUri }),
+      /must target the exact database "vmind_fashion"/
+    );
+  }
+
+  // Staging still works and rejects vmind_fashion
+  const validStaging = resolveMongoConfig({
+    DB_ENV: "staging",
+    MONGO_URI_STAGING: "mongodb+srv://u:p@cluster.example.net/vmind_fashion_staging?retryWrites=true"
+  });
+  assert.equal(validStaging.configuredDbName, "vmind_fashion_staging");
+
+  // 2. Startup validation requires NODE_ENV=production and DISABLE_SEED=true when DB_ENV=production
+  assert.throws(
+    () =>
+      validateStartupEnvironment({
+        DB_ENV: "production",
+        NODE_ENV: "production",
+        JWT_SECRET: "vmind_test_secret_min_32_characters_long_2026"
+      }),
+    /requires DISABLE_SEED=true/
+  );
+  const okProdStartup = validateStartupEnvironment({
+    DB_ENV: "production",
+    NODE_ENV: "production",
+    DISABLE_SEED: "true",
+    JWT_SECRET: "vmind_test_secret_min_32_characters_long_2026"
+  });
+  assert.equal(okProdStartup.isProduction, true);
+
+  // Staging does not require DISABLE_SEED=true
+  const okStagingStartup = validateStartupEnvironment({
+    DB_ENV: "staging",
+    NODE_ENV: "production",
+    JWT_SECRET: "vmind_test_secret_min_32_characters_long_2026"
+  });
+  assert.equal(okStagingStartup.dbEnv, "staging");
+
+  // 3. startServer skips seedDatabase in production regardless of mock
+  let prodSeedCalled = false;
+  await app.startServer({
+    env: {
+      NODE_ENV: "production",
+      DB_ENV: "production",
+      DISABLE_SEED: "true",
+      JWT_SECRET: "vmind_test_secret_min_32_characters_long_2026"
+    },
+    validateStartup: validateStartupEnvironment,
+    connect: async () => ({}),
+    ensureOrderIndexes: async () => ({ status: "ready" }),
+    seedDatabase: async () => {
+      prodSeedCalled = true;
+    },
+    listen: async () => ({ close: () => {} }),
+    exitOnFailure: false
+  });
+  assert.equal(prodSeedCalled, false);
+
+  // 4. ensureDatabaseSeeded never creates demo products/coupons/orders/reviews in production
+  const orig = {
+    userFindOne: User.findOne,
+    userCreate: User.create,
+    prodCount: Product.countDocuments,
+    couponCount: Coupon.countDocuments,
+    orderCount: Order.countDocuments,
+    reviewCount: Review.countDocuments,
+    cfgFindOne: StoreConfig.findOne
+  };
+  const savedEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    DB_ENV: process.env.DB_ENV,
+    DISABLE_SEED: process.env.DISABLE_SEED,
+    ADMIN_SEED_PASSWORD: process.env.ADMIN_SEED_PASSWORD
+  };
+  try {
+    let demoSeedTouched = false;
+    User.findOne = async () => ({ _id: "existing-admin", role: "admin" });
+    User.create = async () => ({});
+    Product.countDocuments = async () => {
+      demoSeedTouched = true;
+      return 0;
+    };
+    Coupon.countDocuments = async () => {
+      demoSeedTouched = true;
+      return 0;
+    };
+    Order.countDocuments = async () => {
+      demoSeedTouched = true;
+      return 0;
+    };
+    Review.countDocuments = async () => {
+      demoSeedTouched = true;
+      return 0;
+    };
+    StoreConfig.findOne = async () => {
+      demoSeedTouched = true;
+      return null;
+    };
+
+    process.env.NODE_ENV = "production";
+    process.env.DB_ENV = "production";
+    delete process.env.DISABLE_SEED;
+    process.env.ADMIN_SEED_PASSWORD = "Strong_Prod_Admin_Pass_2026!";
+
+    const seedRes = await ensureDatabaseSeeded();
+    assert.equal(seedRes.skippedDemoData, true);
+    assert.equal(demoSeedTouched, false);
+  } finally {
+    User.findOne = orig.userFindOne;
+    User.create = orig.userCreate;
+    Product.countDocuments = orig.prodCount;
+    Coupon.countDocuments = orig.couponCount;
+    Order.countDocuments = orig.orderCount;
+    Review.countDocuments = orig.reviewCount;
+    StoreConfig.findOne = orig.cfgFindOne;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+
+  // 5. bootstrapProductionAdmin safety checks (zero DB connections)
+  assert.equal(hasCliPasswordArgument(["--password=secret"]), true);
+  assert.equal(hasCliPasswordArgument(["-p"]), true);
+
+  const prodEnv = {
+    NODE_ENV: "production",
+    DB_ENV: "production",
+    DISABLE_SEED: "true",
+    JWT_SECRET: "vmind_test_secret_min_32_characters_long_2026",
+    MONGO_URI: "mongodb+srv://u:p@cluster.example.net/vmind_fashion?retryWrites=true"
+  };
+
+  await assert.rejects(
+    () => bootstrapProductionAdmin({ env: prodEnv, argv: ["--password=abcdefghijkl"] }),
+    /command-line arguments/
+  );
+  await assert.rejects(
+    () =>
+      bootstrapProductionAdmin({
+        env: { ...prodEnv, MONGO_URI: "mongodb+srv://u:p@cluster.example.net/wrong_db" },
+        argv: []
+      }),
+    /must target the exact database "vmind_fashion"/
+  );
+  await assert.rejects(
+    () =>
+      bootstrapProductionAdmin({
+        env: prodEnv,
+        argv: [],
+        promptPassword: async () => "short123"
+      }),
+    /at least 12 characters/
+  );
+  await assert.rejects(
+    () =>
+      bootstrapProductionAdmin({
+        env: prodEnv,
+        argv: [],
+        promptPassword: async () => "Strong_Admin_Pass_2026!",
+        connect: async () => ({ connection: { name: "vmind_fashion" } }),
+        userModel: { findOne: async () => ({ _id: "adm1", role: "admin" }) },
+        disconnect: async () => {}
+      }),
+    /already exists/
+  );
+
+  let createdAdminPayload = null;
+  const bootRes = await bootstrapProductionAdmin({
+    env: prodEnv,
+    argv: [],
+    promptPassword: async () => "Strong_Admin_Pass_2026!",
+    connect: async () => ({ connection: { name: "vmind_fashion" } }),
+    userModel: {
+      findOne: async () => null,
+      create: async (doc) => {
+        createdAdminPayload = doc;
+        return { _id: "adm_new_1", email: doc.email, role: doc.role };
+      }
+    },
+    disconnect: async () => {}
+  });
+  assert.equal(bootRes.success, true);
+  assert.equal(bootRes.database, "vmind_fashion");
+  assert.equal(createdAdminPayload.role, "admin");
+  assert.equal(createdAdminPayload.email, "admin@vmind.in");
+});

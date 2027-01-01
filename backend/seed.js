@@ -80,6 +80,11 @@ async function ensureDatabaseSeeded({ force = false } = {}) {
     }
   }
 
+  // Never seed demo products, coupons, orders, or reviews automatically in production
+  if (isProd) {
+    return { skippedDemoData: true };
+  }
+
   // 2. Seed Products
   const productCount = await Product.countDocuments();
   if (force || productCount === 0) {

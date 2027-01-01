@@ -168,7 +168,10 @@ async function startServer({
       OrderModel: orderModel,
       dbEnv: env?.DB_ENV || null
     });
-    await seedDatabase();
+    const resolvedDbEnv = String(env?.DB_ENV || "").trim().toLowerCase();
+    if (resolvedDbEnv !== "production") {
+      await seedDatabase();
+    }
     if (typeof listen === "function") {
       serverInstance = await listen(PORT);
     } else {

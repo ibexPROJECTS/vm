@@ -5,7 +5,7 @@ import Link from "next/link";
 import Logo from "./Logo";
 import { useLoading } from "@/hooks/useAsyncAction";
 import { LoadingButton } from "./LoadingUI";
-import { Mail, Check, Instagram, Facebook, ShieldCheck } from "lucide-react";
+import { Mail, Check, ShieldCheck } from "lucide-react";
 
 export default function Footer() {
   const [email, setEmail] = useState("");

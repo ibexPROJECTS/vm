@@ -185,6 +185,12 @@ function validateStartupEnvironment(env = process.env) {
     );
   }
 
+  if (dbEnv === "production" && String(env?.DISABLE_SEED || "").trim().toLowerCase() !== "true") {
+    throw new Error(
+      "FATAL: DB_ENV=production requires DISABLE_SEED=true to prevent automatic seeding in production."
+    );
+  }
+
   if (isProductionRuntime(env) && (!env?.JWT_SECRET || String(env.JWT_SECRET).trim().length < 16)) {
     throw new Error(
       "FATAL: JWT_SECRET must be configured with at least 16 characters in production."
@@ -240,9 +246,9 @@ function resolveMongoConfig(env = process.env) {
     );
   }
 
-  if (rawDbEnv === "production" && configuredDbName === "vmind_fashion_staging") {
+  if (rawDbEnv === "production" && configuredDbName !== "vmind_fashion") {
     throw new Error(
-      'Safety check failed: MONGO_URI points to staging database "vmind_fashion_staging" instead of "vmind_fashion".'
+      'Safety check failed: MONGO_URI for DB_ENV=production must target the exact database "vmind_fashion".'
     );
   }
 
