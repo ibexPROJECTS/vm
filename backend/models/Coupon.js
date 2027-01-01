@@ -25,10 +25,24 @@ const couponSchema = new mongoose.Schema(
       default: 0,
       min: 0
     },
+    maxUses: {
+      type: Number,
+      default: null,
+      min: 1
+    },
     status: {
       type: String,
       enum: ["Active", "Inactive"],
       default: "Active"
+    },
+    idempotencyKey: {
+      type: String,
+      unique: true,
+      sparse: true
+    },
+    appliedRollbackKeys: {
+      type: [String],
+      default: []
     }
   },
   {

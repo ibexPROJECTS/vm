@@ -56,6 +56,42 @@ export function getVideoUrl(localPath) {
 }
 
 /**
+ * Applies Cloudinary delivery optimizations (f_auto, q_auto) to res.cloudinary.com URLs.
+ * Local paths (e.g. "/products/...") and non-Cloudinary URLs are returned untouched.
+ *
+ * @param {string} url - Asset URL or local path
+ * @param {object} [options] - Optional width, height, crop
+ * @returns {string} - Optimized URL or original path
+ */
+export function optimizeMediaUrl(url, options = {}) {
+  if (!url || typeof url !== "string") return url || "";
+  const trimmed = url.trim();
+  if (!trimmed.startsWith("https://res.cloudinary.com/")) {
+    return trimmed;
+  }
+
+  const uploadMarker = "/upload/";
+  const markerIdx = trimmed.indexOf(uploadMarker);
+  if (markerIdx === -1) return trimmed;
+
+  const prefix = trimmed.slice(0, markerIdx + uploadMarker.length);
+  const rest = trimmed.slice(markerIdx + uploadMarker.length);
+  if (!rest) return trimmed;
+
+  const firstSegment = rest.split("/")[0] || "";
+  if (firstSegment.includes("f_auto") && firstSegment.includes("q_auto")) {
+    return trimmed;
+  }
+
+  const transforms = ["f_auto", "q_auto"];
+  if (options.width) transforms.push(`w_${options.width}`);
+  if (options.height) transforms.push(`h_${options.height}`);
+  if (options.crop) transforms.push(`c_${options.crop}`);
+
+  return `${prefix}${transforms.join(",")}/${rest}`;
+}
+
+/**
  * Maps known video identifiers to their corresponding campaign and poster assets.
  */
 export const VIDEO_MANIFEST = {

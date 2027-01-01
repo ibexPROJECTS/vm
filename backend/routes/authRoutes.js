@@ -2,42 +2,67 @@ const express = require("express");
 const User = require("../models/User");
 const Order = require("../models/Order");
 const { signToken, protect } = require("../middleware/auth");
+const { signOrderTrackingToken } = require("../utils/orderHelper");
 
 const router = express.Router();
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 async function getUserRecentOrders(user) {
-  const orders = await Order.find({
-    $or: [{ user: user._id }, { email: user.email }]
-  })
+  if (!user?._id) return [];
+  const orders = await Order.find({ user: user._id })
     .sort({ createdAt: -1 })
     .limit(20)
     .lean();
 
-  return orders.map((ord) => ({
-    id: ord.id,
-    date: ord.date,
-    items: ord.items
-      .map((it) => `${it.name}${it.size ? ` (Size: ${it.size})` : ""}${it.qty > 1 ? ` x${it.qty}` : ""}`)
-      .join(", "),
-    itemLines: ord.items || [],
-    subtotal: ord.subtotal || ord.total,
-    discountCode: ord.discountCode || "",
-    discountAmount: ord.discountAmount || 0,
-    shipping: ord.shipping || 0,
-    shippingMethod: ord.shippingMethod || "standard",
-    total: `₹${Number(ord.total || 0).toLocaleString("en-IN")}`,
-    rawTotal: ord.total,
-    payment: ord.payment || "Prepaid Online",
-    paymentStatus: ord.paymentStatus || "Paid",
-    paymentId: ord.paymentId || "",
-    address: ord.address || "",
-    city: ord.city || "",
-    status: ord.status === "Shipped" ? `In Transit (${ord.awb || "BlueDart Express"})` : ord.status,
-    rawStatus: ord.status,
-    awb: ord.awb
-  }));
+  return orders.map((ord) => {
+    const shipmentStatus = ord.shipmentStatus || "Not Created";
+    const courierName = ord.shiprocket?.courierName || "";
+    let displayStatus;
+    if (ord.status === "Cancelled") {
+      displayStatus = "Order Cancelled";
+    } else if (ord.status === "Delivered") {
+      displayStatus =
+        shipmentStatus === "Delivered"
+          ? courierName
+            ? `Delivered (${courierName})`
+            : "Delivered"
+          : "Delivered (Completed by Store)";
+    } else if (shipmentStatus !== "Not Created") {
+      displayStatus = `${shipmentStatus}${courierName ? ` (${courierName})` : ""}`;
+    } else if (ord.status === "Shipped") {
+      displayStatus = `In Transit${ord.awb ? ` (${ord.awb})` : ""}`;
+    } else {
+      displayStatus = ord.status;
+    }
+
+    return {
+      id: ord.id,
+      trackingToken: signOrderTrackingToken(ord),
+      date: ord.date,
+      items: ord.items
+        .map((it) => `${it.name}${it.size ? ` (Size: ${it.size})` : ""}${it.qty > 1 ? ` x${it.qty}` : ""}`)
+        .join(", "),
+      itemLines: ord.items || [],
+      subtotal: ord.subtotal || ord.total,
+      discountCode: ord.discountCode || "",
+      discountAmount: ord.discountAmount || 0,
+      shipping: ord.shipping || 0,
+      shippingMethod: ord.shippingMethod || "standard",
+      total: `₹${Number(ord.total || 0).toLocaleString("en-IN")}`,
+      rawTotal: ord.total,
+      payment: ord.payment || "Prepaid Online",
+      paymentStatus: ord.paymentStatus || "Paid",
+      paymentId: ord.paymentId || "",
+      address: ord.address || "",
+      city: ord.city || "",
+      status: displayStatus,
+      rawStatus: ord.status,
+      shipmentStatus,
+      courierName,
+      awb: ord.shiprocket?.awb || ord.awb || ""
+    };
+  });
 }
 
 function formatUserResponse(user, recentOrders = []) {
@@ -101,6 +126,9 @@ router.post("/register", async (req, res) => {
       user: formatUserResponse(user, recentOrders)
     });
   } catch (error) {
+    if (error?.code === 11000) {
+      return res.status(409).json({ success: false, message: "An account with this email already exists." });
+    }
     console.error("Register error:", error);
     return res.status(500).json({ success: false, message: "Failed to register user." });
   }

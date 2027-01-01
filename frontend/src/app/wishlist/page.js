@@ -4,10 +4,11 @@ import React from "react";
 import Link from "next/link";
 import { useCart } from "@/context/CartContext";
 import { formatPrice } from "@/utils/currency";
+import { InlineLoader } from "@/components/LoadingUI";
 import { Heart, ShoppingBag, Trash2, ArrowRight } from "lucide-react";
 
 export default function WishlistPage() {
-  const { wishlistProducts, toggleWishlist, setQuickAddProduct, addToCart } = useCart();
+  const { wishlistProducts, toggleWishlist, isWishlistLoading, setQuickAddProduct, addToCart } = useCart();
 
   return (
     <div className="min-h-screen bg-white">
@@ -83,12 +84,15 @@ export default function WishlistPage() {
                     </Link>
                     <button
                       type="button"
+                      disabled={isWishlistLoading(product.id)}
+                      aria-busy={isWishlistLoading(product.id)}
                       onClick={() => toggleWishlist(product.id)}
                       aria-label={`Remove ${product.name} from wishlist`}
                       className="ec-heart-btn active"
+                      style={{ cursor: isWishlistLoading(product.id) ? "wait" : "pointer" }}
                       title="Remove from wishlist"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      {isWishlistLoading(product.id) ? <InlineLoader size={14} /> : <Trash2 className="w-4 h-4" />}
                     </button>
                   </div>
 

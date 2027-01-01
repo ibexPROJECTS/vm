@@ -5,6 +5,9 @@ import Link from "next/link";
 import { useCart } from "@/context/CartContext";
 import { PRODUCTS } from "@/data/products";
 import { formatPrice } from "@/utils/currency";
+import { optimizeMediaUrl } from "@/utils/media";
+import { useLoading } from "@/hooks/useAsyncAction";
+import { LoadingButton } from "@/components/LoadingUI";
 import {
   X,
   Plus,
@@ -42,7 +45,8 @@ export default function CartDrawer() {
   } = useCart();
 
   const [inputCode, setInputCode] = useState("");
-  const [isApplying, setIsApplying] = useState(false);
+  const { isLoading, runWithLock } = useLoading();
+  const isApplying = isLoading("coupon");
   const carouselRef = useRef(null);
 
   const scrollSuggestions = (direction) => {
@@ -87,13 +91,10 @@ export default function CartDrawer() {
 
   const handleApplyCoupon = async (e) => {
     e.preventDefault();
-    if (!inputCode) return;
-    setIsApplying(true);
-    try {
+    if (!inputCode.trim()) return;
+    await runWithLock("coupon", async () => {
       await applyDiscount(inputCode);
-    } finally {
-      setIsApplying(false);
-    }
+    });
   };
 
   return (
@@ -168,7 +169,7 @@ export default function CartDrawer() {
                   {/* Thumbnail */}
                   <div className="w-20 h-20 bg-neutral-100 rounded-xs overflow-hidden shrink-0 border border-neutral-200">
                     <img
-                      src={item.image}
+                      src={optimizeMediaUrl(item.image, { width: 240 })}
                       alt={item.name}
                       className="w-full h-full object-cover"
                     />
@@ -381,13 +382,14 @@ export default function CartDrawer() {
                       onChange={(e) => setInputCode(e.target.value)}
                       className="flex-1 px-3 py-2 text-xs border border-neutral-300 rounded focus:outline-hidden focus:border-[#11716c] uppercase tracking-wider"
                     />
-                    <button
+                    <LoadingButton
                       type="submit"
-                      disabled={isApplying}
+                      loading={isApplying}
+                      loadingText="Applying..."
                       className="px-4 py-2 bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-bold rounded uppercase tracking-wider transition-colors"
                     >
                       Apply
-                    </button>
+                    </LoadingButton>
                   </form>
                 )}
                 {discountError && (

@@ -4,13 +4,15 @@ import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useCart } from "@/context/CartContext";
 import { formatPrice } from "@/utils/currency";
+import { optimizeMediaUrl } from "@/utils/media";
 import { apiRequest } from "@/utils/api";
 import { DEFAULT_SIZE_GUIDE } from "@/data/sizeGuide";
+import { InlineLoader } from "@/components/LoadingUI";
 import { X, Check, Ruler, Heart } from "lucide-react";
 
 export default function QuickAddModal() {
   const router = useRouter();
-  const { quickAddProduct, setQuickAddProduct, addToCart, setIsCartOpen, isWishlisted, toggleWishlist } = useCart();
+  const { quickAddProduct, setQuickAddProduct, addToCart, setIsCartOpen, isWishlisted, isWishlistLoading, toggleWishlist } = useCart();
   const [selectedSize, setSelectedSize] = useState("XS");
   const [isAdding, setIsAdding] = useState(false);
   const [showSizeModal, setShowSizeModal] = useState(false);
@@ -139,6 +141,8 @@ export default function QuickAddModal() {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={isWishlistLoading(quickAddProduct.id)}
+              aria-busy={isWishlistLoading(quickAddProduct.id)}
               onClick={() => toggleWishlist(quickAddProduct.id)}
               aria-label="Toggle wishlist"
               style={{
@@ -151,10 +155,14 @@ export default function QuickAddModal() {
                 display: "inline-flex",
                 alignItems: "center",
                 justifyContent: "center",
-                cursor: "pointer"
+                cursor: isWishlistLoading(quickAddProduct.id) ? "wait" : "pointer"
               }}
             >
-              <Heart className="w-4 h-4" fill={isWishlisted(quickAddProduct.id) ? "currentColor" : "none"} />
+              {isWishlistLoading(quickAddProduct.id) ? (
+                <InlineLoader size={14} />
+              ) : (
+                <Heart className="w-4 h-4" fill={isWishlisted(quickAddProduct.id) ? "currentColor" : "none"} />
+              )}
             </button>
             <button
               type="button"
@@ -170,7 +178,7 @@ export default function QuickAddModal() {
         {/* Product Image */}
         <div className="relative w-full aspect-square sm:aspect-4/3 rounded-lg overflow-hidden bg-neutral-100 mb-3 border border-neutral-100">
           <img
-            src={quickAddProduct.primaryImage || quickAddProduct.hoverImage}
+            src={optimizeMediaUrl(quickAddProduct.primaryImage || quickAddProduct.hoverImage, { width: 720 })}
             alt={quickAddProduct.name}
             className="w-full h-full object-cover"
           />

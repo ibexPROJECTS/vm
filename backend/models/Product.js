@@ -81,16 +81,37 @@ const productSchema = new mongoose.Schema(
       type: String,
       default: "/products/sku-01/image_1.jpg"
     },
+    primaryImagePublicId: {
+      type: String,
+      default: ""
+    },
     hoverImage: {
       type: String,
       default: "/products/sku-01/image_2.jpg"
+    },
+    hoverImagePublicId: {
+      type: String,
+      default: ""
     },
     video: {
       type: String,
       default: ""
     },
+    videoPublicId: {
+      type: String,
+      default: ""
+    },
     gallery: {
       type: [String],
+      default: []
+    },
+    galleryMedia: {
+      type: [
+        {
+          url: { type: String, required: true },
+          publicId: { type: String, default: "" }
+        }
+      ],
       default: []
     },
     description: {
@@ -121,6 +142,35 @@ const productSchema = new mongoose.Schema(
     sizes: {
       type: [String],
       default: ["XS", "S", "M", "L", "XL", "XXL"]
+    },
+    shippingWeightKg: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+    packageLengthCm: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+    packageBreadthCm: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+    packageHeightCm: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+    idempotencyKey: {
+      type: String,
+      unique: true,
+      sparse: true
+    },
+    appliedRollbackKeys: {
+      type: [String],
+      default: []
     }
   },
   {

@@ -2,78 +2,94 @@
 
 import React, { useState, useEffect, useCallback, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
-import { apiRequest } from "@/utils/api";
+import { apiRequest, readGuestTrackingToken, storeGuestTrackingToken } from "@/utils/api";
+import { useLoading } from "@/hooks/useAsyncAction";
+import { LoadingButton, SectionLoader } from "@/components/LoadingUI";
 import { Truck, RotateCcw, Check } from "lucide-react";
 
 function ContactContent() {
   const searchParams = useSearchParams();
   const initialOrderParam = searchParams.get("order") || "";
+  const initialTrackingTokenParam = searchParams.get("token") || "";
 
   const [trackingNumber, setTrackingNumber] = useState(initialOrderParam);
+  const [trackingToken, setTrackingToken] = useState(initialTrackingTokenParam);
   const [trackingStatus, setTrackingStatus] = useState(null);
   const [trackingError, setTrackingError] = useState("");
 
   const [formData, setFormData] = useState({ name: "", email: "", phone: "", message: "" });
   const [submitted, setSubmitted] = useState(false);
-  const [isSending, setIsSending] = useState(false);
+  const [contactError, setContactError] = useState("");
+  const { isLoading, runWithLock } = useLoading();
 
-  const performTrack = useCallback(async (idToLookup) => {
+  const performTrack = useCallback(async (idToLookup, tokenOverride = "") => {
     const clean = (idToLookup || "").trim();
     if (!clean) return;
-    setTrackingError("");
-    setTrackingStatus(null);
 
-    try {
-      const res = await apiRequest(`/orders/track/${encodeURIComponent(clean)}`);
-      if (res?.success && res.tracking) {
-        setTrackingStatus(res.tracking);
-        return;
+    await runWithLock("track", async () => {
+      setTrackingError("");
+      setTrackingStatus(null);
+      try {
+        const activeToken = (tokenOverride || readGuestTrackingToken(clean) || "").trim();
+        const res = await apiRequest(`/orders/track/${encodeURIComponent(clean)}`, {
+          headers: activeToken ? { "X-Tracking-Token": activeToken } : {}
+        });
+        if (res?.success && res.tracking) {
+          setTrackingStatus(res.tracking);
+          return;
+        }
+      } catch (err) {
+        if (err.status === 404) {
+          setTrackingError("Order ID or AWB number not found. Try e.g. VM-90412.");
+          return;
+        }
+        setTrackingError(err.message || "Unable to fetch live shipment tracking right now.");
       }
-    } catch (err) {
-      if (err.status === 404) {
-        setTrackingError("Order ID or AWB number not found. Try e.g. VM-90412.");
-        return;
-      }
-      setTrackingStatus({
-        id: clean.toUpperCase(),
-        status: "In Transit with BlueDart Express",
-        rawStatus: "Shipped",
-        estimatedDelivery: "2-3 business days",
-        origin: "V-MIND Warehouse, Jaipur, Rajasthan"
-      });
-    }
-  }, []);
+    });
+  }, [runWithLock]);
 
   useEffect(() => {
     if (initialOrderParam) {
+      let resolvedToken = initialTrackingTokenParam;
+      if (initialTrackingTokenParam && typeof window !== "undefined") {
+        storeGuestTrackingToken(initialOrderParam, initialTrackingTokenParam);
+        try {
+          window.history.replaceState(null, "", `/contact?order=${encodeURIComponent(initialOrderParam)}`);
+        } catch {
+          // ignore history errors
+        }
+      } else if (!resolvedToken) {
+        resolvedToken = readGuestTrackingToken(initialOrderParam);
+      }
       setTrackingNumber(initialOrderParam);
-      performTrack(initialOrderParam);
+      setTrackingToken(resolvedToken);
+      performTrack(initialOrderParam, resolvedToken);
     }
-  }, [initialOrderParam, performTrack]);
+  }, [initialOrderParam, initialTrackingTokenParam, performTrack]);
 
   const handleTrack = async (e) => {
     e.preventDefault();
-    performTrack(trackingNumber);
+    performTrack(trackingNumber, trackingToken);
   };
 
   const handleContactSubmit = async (e) => {
     e.preventDefault();
-    setIsSending(true);
-    try {
-      await apiRequest("/contact", {
-        method: "POST",
-        body: JSON.stringify(formData)
-      });
-    } catch {
-      // Allow graceful confirmation if offline
-    } finally {
-      setIsSending(false);
-      setSubmitted(true);
-      setTimeout(() => {
+    setContactError("");
+    await runWithLock("contact_submit", async () => {
+      try {
+        await apiRequest("/contact", {
+          method: "POST",
+          body: JSON.stringify(formData)
+        });
+        setSubmitted(true);
         setFormData({ name: "", email: "", phone: "", message: "" });
-        setSubmitted(false);
-      }, 4000);
-    }
+        setTimeout(() => {
+          setSubmitted(false);
+        }, 4500);
+      } catch (err) {
+        setContactError(err.message || "Failed to send inquiry. Please verify your connection and retry.");
+      }
+    });
   };
 
   return (
@@ -113,16 +129,25 @@ function ContactContent() {
                   required
                   placeholder="e.g. VM-84920 or AWB"
                   value={trackingNumber}
-                  onChange={(e) => setTrackingNumber(e.target.value)}
+                  onChange={(e) => {
+                    setTrackingNumber(e.target.value);
+                    setTrackingToken("");
+                  }}
                   className="flex-1 px-3 py-2 text-xs border border-neutral-300 rounded focus:outline-hidden focus:border-[#11716c] uppercase"
                 />
-                <button
+                <LoadingButton
                   type="submit"
+                  loading={isLoading("track")}
+                  loadingText="Tracking..."
                   className="firvt-pill-btn bg-[#11716c] hover:bg-[#0c5652] text-white px-5 py-2 text-xs font-bold"
                 >
                   Track
-                </button>
+                </LoadingButton>
               </form>
+
+              {isLoading("track") && (
+                <SectionLoader label="Checking live courier status..." minHeight="90px" />
+              )}
 
               {trackingError && (
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded text-xs text-rose-700 font-semibold">
@@ -131,38 +156,106 @@ function ContactContent() {
               )}
 
               {trackingStatus && (
-                <div className="p-4 bg-white border border-[#11716c]/30 rounded-md space-y-1 text-xs">
-                  <p className="font-bold text-[#11716c]">Order #{trackingStatus.id}</p>
-                  {trackingStatus.awb && (
-                    <p className="text-neutral-500">AWB: <span className="font-mono">{trackingStatus.awb}</span></p>
-                  )}
-                  <p className="text-neutral-800">Status: <span className="font-semibold">{trackingStatus.status}</span></p>
-                  <p className="text-neutral-500">Origin: {trackingStatus.origin}</p>
-                  <p className="text-neutral-500">Estimated Delivery: {trackingStatus.estimatedDelivery}</p>
+                <div className="p-4 bg-white border border-[#11716c]/30 rounded-md space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-bold text-[#11716c]">Order #{trackingStatus.id}</p>
+                    {trackingStatus.paymentStatus && (
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-neutral-100 text-neutral-700">
+                        Payment: {trackingStatus.paymentStatus}
+                      </span>
+                    )}
+                  </div>
 
-                  {trackingStatus.rawStatus === "Cancelled" ? (
+                  <p className="text-neutral-800">
+                    Shipment Status:{" "}
+                    <span className="font-semibold">
+                      {trackingStatus.shipmentStatus || trackingStatus.status}
+                    </span>
+                    {trackingStatus.courierName ? ` (${trackingStatus.courierName})` : ""}
+                  </p>
+
+                  {trackingStatus.awb ? (
+                    <p className="text-neutral-500">
+                      AWB: <span className="font-mono font-semibold text-neutral-800">{trackingStatus.awb}</span>
+                    </p>
+                  ) : (
+                    <p className="text-neutral-500">
+                      AWB: <span className="italic">Not assigned yet (awaiting courier dispatch)</span>
+                    </p>
+                  )}
+
+                  {trackingStatus.origin && (
+                    <p className="text-neutral-500">Origin: {trackingStatus.origin}</p>
+                  )}
+                  {trackingStatus.destination && (
+                    <p className="text-neutral-500">Destination: {trackingStatus.destination}</p>
+                  )}
+                  {trackingStatus.estimatedDelivery && (
+                    <p className="text-neutral-500">
+                      Estimated Delivery: <span className="font-semibold text-neutral-800">{trackingStatus.estimatedDelivery}</span>
+                    </p>
+                  )}
+
+                  {trackingStatus.rawStatus === "Cancelled" || trackingStatus.shipmentStatus === "Cancelled" ? (
                     <div className="ec-timeline">
                       <div className="ec-step cancelled" style={{ gridColumn: "1 / -1" }}>
                         <div className="ec-step-bar" />
-                        <span>Order Cancelled</span>
+                        <span>Shipment Cancelled</span>
                       </div>
+                    </div>
+                  ) : trackingStatus.shipmentStatus === "Delivery Exception" ? (
+                    <div className="p-2.5 bg-amber-50 border border-amber-200 rounded text-[11px] font-semibold text-amber-800">
+                      Courier reported a delivery exception / delay. Our support team will coordinate re-attempt.
                     </div>
                   ) : (
                     <div className="ec-timeline">
                       {[
                         { label: "Confirmed", active: true },
-                        { label: "Packed", active: true },
+                        {
+                          label: "AWB Assigned",
+                          active: Boolean(trackingStatus.awb) ||
+                            ["AWB Assigned", "Pickup Scheduled", "In Transit", "Out for Delivery", "Delivered"].includes(
+                              trackingStatus.shipmentStatus
+                            )
+                        },
                         {
                           label: "In Transit",
-                          active: trackingStatus.rawStatus === "Shipped" || trackingStatus.rawStatus === "Delivered"
+                          active:
+                            trackingStatus.rawStatus === "Shipped" ||
+                            trackingStatus.rawStatus === "Delivered" ||
+                            ["In Transit", "Out for Delivery", "Delivered"].includes(trackingStatus.shipmentStatus)
                         },
-                        { label: "Delivered", active: trackingStatus.rawStatus === "Delivered" }
+                        {
+                          label: "Delivered",
+                          active:
+                            trackingStatus.rawStatus === "Delivered" ||
+                            trackingStatus.shipmentStatus === "Delivered"
+                        }
                       ].map((stage) => (
                         <div key={stage.label} className={`ec-step ${stage.active ? "done" : ""}`}>
                           <div className="ec-step-bar" />
                           <span>{stage.label}</span>
                         </div>
                       ))}
+                    </div>
+                  )}
+
+                  {Array.isArray(trackingStatus.trackingEvents) && trackingStatus.trackingEvents.length > 0 && (
+                    <div className="pt-2 border-t border-neutral-100 space-y-1.5">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">
+                        Courier Scan History
+                      </p>
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                        {trackingStatus.trackingEvents.map((ev, idx) => (
+                          <div key={idx} className="p-2 bg-neutral-50 rounded border border-neutral-100 text-[11px]">
+                            <div className="flex justify-between gap-2 font-semibold text-neutral-800">
+                              <span>{ev.activity || ev.status}</span>
+                              {ev.date && <span className="text-[10px] text-neutral-500">{ev.date}</span>}
+                            </div>
+                            {ev.location && <div className="text-[10px] text-neutral-500">{ev.location}</div>}
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -276,12 +369,20 @@ function ContactContent() {
                   />
                 </div>
 
-                <button
+                {contactError && (
+                  <div className="p-3 bg-rose-50 border border-rose-200 rounded text-xs font-semibold text-rose-700">
+                    {contactError}
+                  </div>
+                )}
+
+                <LoadingButton
                   type="submit"
+                  loading={isLoading("contact_submit")}
+                  loadingText="Sending Inquiry..."
                   className="firvt-pill-btn w-full bg-[#11716c] hover:bg-[#0c5652] text-white py-3.5 text-xs font-bold tracking-widest shadow-md transition-all"
                 >
                   Submit Inquiry
-                </button>
+                </LoadingButton>
               </form>
             )}
           </div>

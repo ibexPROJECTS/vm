@@ -1,0 +1,6 @@
+/dist/
+dist-production/
+.vinext/
+.wrangler/
+.wrangler-production/
+worker-configuration.d.ts

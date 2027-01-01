@@ -2,9 +2,196 @@ const express = require("express");
 const Product = require("../models/Product");
 const Review = require("../models/Review");
 const Order = require("../models/Order");
+const StoreConfig = require("../models/StoreConfig");
 const { protect, optionalAuth, requireAdmin } = require("../middleware/auth");
+const { idempotencyGuard } = require("../middleware/idempotency");
+const {
+  validateCloudinaryAssetMetadata,
+  isOwnedCloudinaryPublicId,
+  safeDestroyCloudinaryAsset
+} = require("../config/cloudinary");
 
 const router = express.Router();
+
+const ALLOWED_PRODUCT_FIELDS = [
+  "name",
+  "subtitle",
+  "price",
+  "originalPrice",
+  "category",
+  "collections",
+  "isNew",
+  "isBestseller",
+  "isWinter",
+  "isWaffle",
+  "tag",
+  "stock",
+  "rating",
+  "reviewsCount",
+  "primaryImage",
+  "primaryImagePublicId",
+  "hoverImage",
+  "hoverImagePublicId",
+  "video",
+  "videoPublicId",
+  "gallery",
+  "galleryMedia",
+  "description",
+  "fabric",
+  "fit",
+  "care",
+  "colors",
+  "sizes",
+  "shippingWeightKg",
+  "packageLengthCm",
+  "packageBreadthCm",
+  "packageHeightCm"
+];
+
+function extractProductCloudinaryAssets(productDoc) {
+  if (!productDoc) return [];
+  const assets = [];
+  if (isOwnedCloudinaryPublicId(productDoc.primaryImagePublicId)) {
+    assets.push({ publicId: productDoc.primaryImagePublicId, resourceType: "image" });
+  }
+  if (isOwnedCloudinaryPublicId(productDoc.hoverImagePublicId)) {
+    assets.push({ publicId: productDoc.hoverImagePublicId, resourceType: "image" });
+  }
+  if (isOwnedCloudinaryPublicId(productDoc.videoPublicId)) {
+    assets.push({ publicId: productDoc.videoPublicId, resourceType: "video" });
+  }
+  if (Array.isArray(productDoc.galleryMedia)) {
+    for (const item of productDoc.galleryMedia) {
+      if (item && isOwnedCloudinaryPublicId(item.publicId)) {
+        assets.push({ publicId: item.publicId, resourceType: "image" });
+      }
+    }
+  }
+  return assets;
+}
+
+function buildSanitizedProductPayload(body = {}, existingDoc = null) {
+  const payload = {};
+  for (const field of ALLOWED_PRODUCT_FIELDS) {
+    if (body[field] !== undefined) {
+      if (
+        ["shippingWeightKg", "packageLengthCm", "packageBreadthCm", "packageHeightCm"].includes(field)
+      ) {
+        if (body[field] === null || body[field] === "") {
+          payload[field] = null;
+        } else {
+          const num = Number(body[field]);
+          payload[field] = Number.isFinite(num) && num >= 0 ? num : null;
+        }
+      } else {
+        payload[field] = body[field];
+      }
+    }
+  }
+
+  // Validate primary, hover, and video media pairs
+  const nextPrimaryUrl =
+    payload.primaryImage !== undefined
+      ? payload.primaryImage
+      : existingDoc?.primaryImage || "/products/sku-01/image_1.jpg";
+  const nextPrimaryPid =
+    payload.primaryImagePublicId !== undefined
+      ? payload.primaryImagePublicId
+      : payload.primaryImage !== undefined && payload.primaryImage !== existingDoc?.primaryImage
+      ? ""
+      : existingDoc?.primaryImagePublicId || "";
+
+  const validatedPrimary = validateCloudinaryAssetMetadata({
+    url: nextPrimaryUrl || "/products/sku-01/image_1.jpg",
+    publicId: nextPrimaryPid,
+    resourceType: "image"
+  });
+  payload.primaryImage = validatedPrimary.url || "/products/sku-01/image_1.jpg";
+  payload.primaryImagePublicId = validatedPrimary.publicId;
+
+  const hasHoverInput = payload.hoverImage !== undefined || payload.hoverImagePublicId !== undefined;
+  const nextHoverUrl = hasHoverInput
+    ? payload.hoverImage || payload.primaryImage
+    : existingDoc?.hoverImage || payload.primaryImage;
+  const nextHoverPid =
+    payload.hoverImagePublicId !== undefined
+      ? payload.hoverImagePublicId
+      : payload.hoverImage !== undefined && payload.hoverImage !== existingDoc?.hoverImage
+      ? ""
+      : existingDoc?.hoverImagePublicId || "";
+
+  const validatedHover = validateCloudinaryAssetMetadata({
+    url: nextHoverUrl,
+    publicId: nextHoverPid,
+    resourceType: "image"
+  });
+  payload.hoverImage = validatedHover.url || payload.primaryImage;
+  payload.hoverImagePublicId = validatedHover.publicId;
+
+  if (payload.video !== undefined || payload.videoPublicId !== undefined) {
+    const validatedVideo = validateCloudinaryAssetMetadata({
+      url: payload.video !== undefined ? payload.video : existingDoc?.video || "",
+      publicId:
+        payload.videoPublicId !== undefined
+          ? payload.videoPublicId
+          : payload.video !== existingDoc?.video
+          ? ""
+          : existingDoc?.videoPublicId || "",
+      resourceType: "video"
+    });
+    payload.video = validatedVideo.url;
+    payload.videoPublicId = validatedVideo.publicId;
+  }
+
+  // Synchronize galleryMedia & gallery strings compatibly
+  if (Array.isArray(payload.galleryMedia)) {
+    const cleanGalleryMedia = [];
+    const cleanGalleryUrls = [];
+    for (const item of payload.galleryMedia) {
+      if (!item || !item.url) continue;
+      const validatedItem = validateCloudinaryAssetMetadata({
+        url: item.url,
+        publicId: item.publicId || "",
+        resourceType: "image"
+      });
+      if (validatedItem.url) {
+        cleanGalleryMedia.push({
+          url: validatedItem.url,
+          publicId: validatedItem.publicId
+        });
+        cleanGalleryUrls.push(validatedItem.url);
+      }
+    }
+    payload.galleryMedia = cleanGalleryMedia;
+    payload.gallery = cleanGalleryUrls.length > 0 ? cleanGalleryUrls : [payload.primaryImage];
+  } else if (Array.isArray(payload.gallery)) {
+    const cleanUrls = [];
+    for (const url of payload.gallery) {
+      if (!url) continue;
+      const validatedUrl = validateCloudinaryAssetMetadata({
+        url,
+        publicId: "",
+        resourceType: "image"
+      });
+      if (validatedUrl.url) cleanUrls.push(validatedUrl.url);
+    }
+    payload.gallery = cleanUrls.length > 0 ? cleanUrls : [payload.primaryImage];
+    if (existingDoc?.galleryMedia && Array.isArray(existingDoc.galleryMedia)) {
+      const existingByUrl = new Map(existingDoc.galleryMedia.map((m) => [m.url, m.publicId || ""]));
+      payload.galleryMedia = payload.gallery.map((url) => ({
+        url,
+        publicId: existingByUrl.get(url) || ""
+      }));
+    }
+  } else if (!existingDoc) {
+    payload.gallery = [payload.primaryImage];
+    payload.galleryMedia = [
+      { url: payload.primaryImage, publicId: payload.primaryImagePublicId || "" }
+    ];
+  }
+
+  return payload;
+}
 
 // GET /api/products
 router.get("/", async (req, res) => {
@@ -90,59 +277,103 @@ router.get("/:idOrSlug", async (req, res) => {
 });
 
 // POST /api/products (Admin)
-router.post("/", protect, requireAdmin, async (req, res) => {
+router.post("/", protect, requireAdmin, idempotencyGuard({ scope: "product_create" }), async (req, res) => {
+  const cleanIdemKey = String(
+    req.headers["x-idempotency-key"] || req.body?.idempotencyKey || ""
+  ).trim();
   try {
-    const body = req.body;
+    if (cleanIdemKey) {
+      const existingByIdem = await Product.findOne({ idempotencyKey: cleanIdemKey }).lean();
+      if (existingByIdem) {
+        return res.status(200).json({ success: true, idempotent: true, product: existingByIdem });
+      }
+    }
+
+    const body = req.body || {};
     if (!body.name || body.price === undefined) {
       return res.status(400).json({ success: false, message: "Product name and price are required." });
     }
 
+    const sanitized = buildSanitizedProductPayload(body, null);
+
     const totalExisting = await Product.countDocuments();
-    const id = body.id || `sku-${String(totalExisting + 1).padStart(2, "0")}-${Date.now().toString().slice(-3)}`;
-    const baseSlug = body.name
+    const id =
+      (typeof body.id === "string" && body.id.trim()) ||
+      `sku-${String(totalExisting + 1).padStart(2, "0")}-${Date.now().toString().slice(-3)}`;
+    const baseSlug = String(sanitized.name)
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "");
-    const slug = body.slug || `${baseSlug}-${Date.now().toString().slice(-4)}`;
+    const slug =
+      (typeof body.slug === "string" && body.slug.trim()) ||
+      `${baseSlug}-${Date.now().toString().slice(-4)}`;
 
-    const collections = Array.isArray(body.collections) ? [...body.collections] : [];
-    if (body.isNew && !collections.includes("new-arrivals")) collections.push("new-arrivals");
-    if (body.isBestseller && !collections.includes("best-sellers")) collections.push("best-sellers");
+    const collections = Array.isArray(sanitized.collections) ? [...sanitized.collections] : [];
+    if (sanitized.isNew && !collections.includes("new-arrivals")) collections.push("new-arrivals");
+    if (sanitized.isBestseller && !collections.includes("best-sellers")) collections.push("best-sellers");
 
-    const primaryImage = body.primaryImage || "/products/sku-01/image_1.jpg";
     const product = await Product.create({
-      ...body,
+      ...sanitized,
       id,
       slug,
       collections,
-      primaryImage,
-      hoverImage: body.hoverImage || primaryImage,
-      gallery: Array.isArray(body.gallery) && body.gallery.length > 0 ? body.gallery : [primaryImage]
+      ...(cleanIdemKey ? { idempotencyKey: cleanIdemKey } : {})
     });
 
     return res.status(201).json({ success: true, product: product.toObject() });
   } catch (error) {
+    if (error?.code === 11000 && cleanIdemKey) {
+      const existing = await Product.findOne({ idempotencyKey: cleanIdemKey }).lean();
+      if (existing) {
+        return res.status(200).json({ success: true, idempotent: true, product: existing });
+      }
+    }
     console.error("Create product error:", error);
-    return res.status(500).json({ success: false, message: "Failed to create product." });
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.statusCode ? error.message : "Failed to create product."
+    });
   }
 });
 
 // PUT /api/products/:id (Admin)
 router.put("/:id", protect, requireAdmin, async (req, res) => {
   try {
+    const existing = await Product.findOne({
+      $or: [{ id: req.params.id }, { slug: req.params.id }]
+    }).lean();
+
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Product not found." });
+    }
+
+    const sanitizedUpdate = buildSanitizedProductPayload(req.body || {}, existing);
     const updated = await Product.findOneAndUpdate(
-      { $or: [{ id: req.params.id }, { slug: req.params.id }] },
-      req.body,
+      { _id: existing._id },
+      { $set: sanitizedUpdate },
       { new: true, runValidators: true }
     ).lean();
 
-    if (!updated) {
-      return res.status(404).json({ success: false, message: "Product not found." });
+    // Safely clean up any replaced Cloudinary assets no longer present on this product or elsewhere
+    const oldAssets = extractProductCloudinaryAssets(existing);
+    const nextPublicIds = new Set(extractProductCloudinaryAssets(updated).map((a) => a.publicId));
+    const removedAssets = oldAssets.filter((asset) => !nextPublicIds.has(asset.publicId));
+
+    for (const asset of removedAssets) {
+      await safeDestroyCloudinaryAsset(asset.publicId, {
+        resourceType: asset.resourceType,
+        ProductModel: Product,
+        StoreConfigModel: StoreConfig,
+        excludeProductId: existing.id
+      });
     }
 
     return res.json({ success: true, product: updated });
   } catch (error) {
-    return res.status(500).json({ success: false, message: "Failed to update product." });
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.statusCode ? error.message : "Failed to update product."
+    });
   }
 });
 
@@ -155,6 +386,15 @@ router.delete("/:id", protect, requireAdmin, async (req, res) => {
 
     if (!deleted) {
       return res.status(404).json({ success: false, message: "Product not found." });
+    }
+
+    const deletedAssets = extractProductCloudinaryAssets(deleted);
+    for (const asset of deletedAssets) {
+      await safeDestroyCloudinaryAsset(asset.publicId, {
+        resourceType: asset.resourceType,
+        ProductModel: Product,
+        StoreConfigModel: StoreConfig
+      });
     }
 
     return res.json({ success: true, message: "Product deleted", id: deleted.id });
